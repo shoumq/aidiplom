@@ -21,6 +21,19 @@ export const useWriterApi = () => {
     write: (id: string, settings: Settings, section_indices?: number[]) => api<Chat>(`/chats/${id}/write`, { method: 'POST', body: { settings, section_indices } }),
     revise: (id: string, section_index: number | undefined, instruction: string, settings: Settings) => api<Chat>(`/chats/${id}/revise`, { method: 'POST', body: { section_index, instruction, settings } }),
     reset: (id: string) => api<Chat>(`/chats/${id}/work`, { method: 'DELETE' }),
-    download: (id: string, kind: 'md' | 'docx') => `${config.public.apiBase}/chats/${id}/download/${kind}`
+    async downloadWord(id: string) {
+      const response = await fetch(`${config.public.apiBase}/chats/${id}/download/docx`, {
+        credentials: 'include'
+      })
+      if (!response.ok) {
+        const error = await response.json().catch(() => null)
+        throw new Error(typeof error?.detail === 'string' ? error.detail : 'Не удалось скачать документ Word')
+      }
+      const file = await response.blob()
+      if (file.type !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || !file.size) {
+        throw new Error('Сервер не вернул документ Word')
+      }
+      return file
+    }
   }
 }

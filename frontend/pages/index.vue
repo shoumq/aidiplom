@@ -9,6 +9,7 @@ const current = ref<Chat | null>(null)
 const meta = ref<any>(null)
 const prompt = ref('')
 const busy = ref('')
+const downloading = ref(false)
 const error = ref('')
 const mobilePanel = ref<'chats' | 'editor' | 'settings'>('editor')
 const shell = ref<HTMLElement | null>(null)
@@ -142,6 +143,27 @@ function dismissCheckout() {
 
 function messageHtml(text: string) { return md.render(text) }
 function explainError(e: any) { error.value = e?.data?.detail || e?.message || 'Не удалось выполнить действие' }
+async function downloadWord() {
+  const chatId = current.value?.id
+  if (!chatId || downloading.value) return
+  downloading.value = true
+  error.value = ''
+  try {
+    const file = await writer.downloadWord(chatId)
+    if (current.value?.id !== chatId) return
+    const url = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'work.docx'
+    document.body.append(link)
+    try { link.click() } finally {
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+  } catch (e) {
+    if (current.value?.id === chatId) explainError(e)
+  } finally { downloading.value = false }
+}
 async function refreshList() { chats.value = await writer.chats() }
 async function refreshBalance() {
   const accountId = user.value?.id
@@ -466,7 +488,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="workspace-actions">
-          <a v-if="lastAssistant && current" class="toolbar-action download-action" :href="writer.download(current.id, 'docx')" aria-label="Скачать Word"><Icon name="lucide:download" /><span>Скачать Word</span></a>
+          <button v-if="lastAssistant && current" type="button" class="toolbar-action download-action" :disabled="downloading" :aria-busy="downloading" aria-label="Скачать Word" @click="downloadWord"><Icon :name="downloading ? 'lucide:loader-circle' : 'lucide:download'" :class="{ spin: downloading }" /><span>Скачать Word</span></button>
           <button type="button" class="toolbar-action help-action" aria-label="Как пользоваться" @click="guideDialog?.showModal()"><Icon name="lucide:circle-help" /><span>Как пользоваться</span></button>
           <button v-if="!user && !sessionLoading" type="button" class="toolbar-action login-action" @click="openAuth()">Войти</button>
           <button ref="settingsTrigger" type="button" class="toolbar-action settings-trigger" aria-label="Параметры" aria-controls="settings-panel" :aria-expanded="mobilePanel === 'settings'" @click="mobilePanel = 'settings'"><Icon name="lucide:sliders-horizontal" /><span>Параметры</span></button>

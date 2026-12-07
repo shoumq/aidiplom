@@ -1,9 +1,11 @@
 import os
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from fastapi import HTTPException
 
@@ -147,6 +149,18 @@ class FulfillmentTests(unittest.TestCase):
         app.CHATS[self.cid]["history"][-1].pop("order_id")
         self.assertIsNone(app.get_chat(self.cid, self.user)["pending_order_id"])
         self.assertEqual(app.get_order(order, self.user)["status"], "completed")
+
+    def test_word_download_requires_text_and_returns_document(self):
+        order = self.quote()
+        self.pay(order)
+        with self.assertRaises(HTTPException) as error:
+            app.download(self.cid, "docx", self.user)
+        self.assertEqual(error.exception.status_code, 404)
+        self.generate(order)
+        response = app.download(self.cid, "docx", self.user)
+        self.assertEqual(response.media_type, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        with ZipFile(BytesIO(response.body)) as document:
+            self.assertIn(b"Original text", document.read("word/document.xml"))
 
     def test_plan_and_section_share_quota_and_preserve_progress(self):
         self.settings.work_type = next(iter(app.LONG_WORKS))
