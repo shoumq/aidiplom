@@ -11,7 +11,17 @@ const prompt = ref('')
 const busy = ref('')
 const error = ref('')
 const mobilePanel = ref<'chats' | 'editor' | 'settings'>('editor')
-const advanced = ref(false)
+const shell = ref<HTMLElement | null>(null)
+const historyTrigger = ref<HTMLButtonElement | null>(null)
+const settingsTrigger = ref<HTMLButtonElement | null>(null)
+const historyClose = ref<HTMLButtonElement | null>(null)
+const settingsClose = ref<HTMLButtonElement | null>(null)
+const composerInput = ref<HTMLTextAreaElement | null>(null)
+const manuscript = ref<HTMLElement | null>(null)
+const historyDrawer = ref(false)
+const settingsDrawer = ref(false)
+const sessionLoading = ref(true)
+const quoting = computed(() => busy.value === 'Рассчитываю стоимость')
 const revision = ref({ index: 0, instruction: '' })
 const linksText = ref('')
 const user = ref<User | null>(null)
@@ -19,6 +29,7 @@ const authMode = ref<'login' | 'register'>('login')
 const authForm = reactive({ email: '', password: '', privacyAccepted: false, offerAccepted: false, referralCode: '' })
 const authDialog = ref<HTMLDialogElement | null>(null)
 const guideDialog = ref<HTMLDialogElement | null>(null)
+const checkoutDialog = ref<HTMLDialogElement | null>(null)
 const authError = ref('')
 const offerAccepted = ref(false)
 const applyCredit = ref(true)
@@ -42,6 +53,7 @@ const referralLink = computed(() => {
   return url.href
 })
 const selectedSectionText = computed(() => sectionIndex.value === undefined ? '' : current.value?.lw?.written?.[sectionIndex.value]?.[0] ?? '')
+const activeConversation = computed(() => !!current.value?.history.length || (!!selectedSectionText.value && !current.value?.lw.final))
 watch(() => current.value?.id, () => { sectionIndex.value = undefined })
 const selectedWords = computed({
   get: () => isLong.value ? settings.total_words : settings.words,
@@ -51,6 +63,74 @@ const selectedPages = computed({
   get: () => Math.max(1, Math.ceil(selectedWords.value / 350)),
   set: (value: number) => { selectedWords.value = Math.max(1, Number(value) || 1) * 350 }
 })
+
+function closePanel() { mobilePanel.value = 'editor' }
+
+function keepFocusInPanel(event: KeyboardEvent) {
+  if (mobilePanel.value === 'editor') return
+  const closeButton = mobilePanel.value === 'chats' ? historyClose.value : settingsClose.value
+  const controls = Array.from(closeButton?.closest('aside')?.querySelectorAll<HTMLElement>(
+    'a[href], button, input, select, textarea, summary'
+  ) ?? []).filter(control => !control.matches(':disabled') && control.getClientRects().length)
+  if (controls.length === 0) return
+  const edge = event.shiftKey ? controls[0] : controls[controls.length - 1]
+  if (document.activeElement !== edge) return
+  event.preventDefault()
+  const next = event.shiftKey ? controls[controls.length - 1] : controls[0]
+  next?.focus()
+}
+
+function updateViewport() {
+  historyDrawer.value = window.matchMedia('(max-width: 760px)').matches
+  settingsDrawer.value = window.matchMedia('(max-width: 1180px)').matches
+  if ((mobilePanel.value === 'chats' && !historyDrawer.value)
+    || (mobilePanel.value === 'settings' && !settingsDrawer.value)) closePanel()
+
+  // Safari may resize only the visual viewport when the keyboard opens.
+  const viewport = window.visualViewport
+  if (viewport?.scale === 1) shell.value?.style.setProperty('--workspace-height', `${viewport.height}px`)
+  else shell.value?.style.removeProperty('--workspace-height')
+  resizeComposer()
+  if (historyDrawer.value && document.activeElement === composerInput.value) {
+    composerInput.value?.form?.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+function resizeComposer() {
+  const input = composerInput.value
+  if (!input) return
+  input.style.height = 'auto'
+  input.style.height = `${input.scrollHeight}px`
+}
+
+watch(mobilePanel, (panel, previous) => {
+  if (panel === 'chats') historyClose.value?.focus()
+  else if (panel === 'settings') settingsClose.value?.focus()
+  else if (previous === 'chats' && historyDrawer.value) historyTrigger.value?.focus()
+  else if (previous === 'settings' && settingsDrawer.value) settingsTrigger.value?.focus()
+}, { flush: 'post' })
+
+watch([prompt, activeConversation], resizeComposer, { flush: 'post' })
+watch([() => current.value?.id, () => current.value?.history.length, lastAssistant, selectedSectionText], () => {
+  if (manuscript.value && activeConversation.value) manuscript.value.scrollTop = manuscript.value.scrollHeight
+}, { flush: 'post' })
+
+watch(() => !!checkout.value, (open) => {
+  if (open && !checkoutDialog.value?.open) checkoutDialog.value?.showModal()
+  else if (!open) checkoutDialog.value?.close()
+}, { flush: 'post' })
+
+async function showSelectedSection() {
+  closePanel()
+  await nextTick()
+  const section = manuscript.value?.querySelector<HTMLElement>('.selected-section')
+  section?.focus({ preventScroll: true })
+  section?.scrollIntoView({ block: 'start' })
+}
+
+function dismissCheckout() {
+  if (!busy.value) checkout.value = null
+}
 
 function messageHtml(text: string) { return md.render(text) }
 function explainError(e: any) { error.value = e?.data?.detail || e?.message || 'Не удалось выполнить действие' }
@@ -89,6 +169,7 @@ function setExample(type: 'Эссе' | 'Курсовая работа') {
   prompt.value = type === 'Эссе'
     ? 'Напиши эссе о влиянии искусственного интеллекта на образование'
     : 'Составь план курсовой работы по цифровой трансформации бизнеса'
+  composerInput.value?.focus()
 }
 function setLiveStyle(event: Event) {
   settings.live_style_enabled = (event.target as HTMLInputElement).checked
@@ -240,6 +321,9 @@ async function restorePayment() {
 }
 
 onMounted(async () => {
+  updateViewport()
+  window.addEventListener('resize', updateViewport)
+  window.visualViewport?.addEventListener('resize', updateViewport)
   if (typeof route.query.ref === 'string') authForm.referralCode = route.query.ref.slice(0, 32)
   const results = await Promise.allSettled([loadMeta(), writer.me()])
   if (results[0].status === 'rejected') explainError(results[0].reason)
@@ -250,13 +334,19 @@ onMounted(async () => {
   } else if (session.reason?.status !== 401 && session.reason?.statusCode !== 401) {
     explainError(session.reason)
   }
+  sessionLoading.value = false
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', updateViewport)
+  window.visualViewport?.removeEventListener('resize', updateViewport)
 })
 </script>
 
 <template>
   <dialog ref="authDialog" class="auth-card app-dialog" aria-labelledby="auth-title">
-      <button type="button" class="checkout-close" aria-label="Закрыть" @click="authDialog?.close()">×</button>
-      <div class="auth-brand"><img class="brand-logo" src="/avtorskaya-logo.png" alt=""><strong>Авторская</strong></div>
+      <button type="button" class="dialog-close icon-button" aria-label="Закрыть" @click="authDialog?.close()"><Icon name="lucide:x" /></button>
+      <div class="auth-brand"><span class="brand-stamp"><img class="brand-logo" src="/avtorskaya-mark.png" alt=""></span><strong>Авторская</strong></div>
       <h1 id="auth-title">{{ authMode === 'login' ? 'Войти' : 'Создать аккаунт' }}</h1>
       <p>{{ authMode === 'login' ? 'Ваши работы доступны после входа.' : 'Сохраняйте чаты и продолжайте работу с любого устройства.' }}</p>
       <form @submit.prevent="authenticate">
@@ -270,128 +360,270 @@ onMounted(async () => {
         <div v-if="authError" class="auth-error" role="alert">{{ authError }}</div>
         <button class="auth-submit" :disabled="authBusy">{{ authBusy ? 'Подождите…' : authMode === 'login' ? 'Войти' : 'Зарегистрироваться' }}</button>
       </form>
-      <button class="auth-switch" @click="authMode = authMode === 'login' ? 'register' : 'login'; authError = ''">{{ authMode === 'login' ? 'Нет аккаунта? Зарегистрироваться' : 'Уже есть аккаунт? Войти' }}</button>
+      <button class="auth-switch text-action" @click="authMode = authMode === 'login' ? 'register' : 'login'; authError = ''">{{ authMode === 'login' ? 'Нет аккаунта? Зарегистрироваться' : 'Уже есть аккаунт? Войти' }}</button>
   </dialog>
-  <div class="app-shell">
-    <header class="mobile-nav">
-      <button @click="mobilePanel = 'chats'"><Icon name="lucide:library" /> Чаты</button>
-      <strong>Авторская</strong>
-      <button @click="mobilePanel = 'settings'"><Icon name="lucide:sliders-horizontal" /> Настройки</button>
-    </header>
+  <div ref="shell" class="app-shell" @keydown.esc="closePanel" @keydown.tab="keepFocusInPanel">
+    <div v-if="mobilePanel !== 'editor'" class="drawer-scrim" aria-hidden="true" @click="closePanel" />
 
-    <aside class="chat-rail" :class="{ 'mobile-show': mobilePanel === 'chats' }">
-      <div class="brand"><img class="brand-logo" src="/avtorskaya-logo.png" alt=""><div><strong>Авторская</strong><small>Учебные работы</small></div></div>
+    <aside
+      id="history-panel"
+      class="chat-rail"
+      :class="{ 'drawer-open': mobilePanel === 'chats' }"
+      :role="historyDrawer ? 'dialog' : undefined"
+      :aria-modal="historyDrawer && mobilePanel === 'chats' ? true : undefined"
+      aria-labelledby="brand-name"
+      :inert="mobilePanel === 'settings'"
+    >
+      <div class="brand">
+        <span class="brand-stamp"><img class="brand-logo" src="/avtorskaya-mark.png" alt=""></span>
+        <strong id="brand-name">Авторская</strong>
+        <button ref="historyClose" class="icon-button drawer-close" type="button" aria-label="Закрыть историю" @click="closePanel"><Icon name="lucide:x" /></button>
+      </div>
       <button class="new-chat" :disabled="!!busy" @click="createChat"><Icon name="lucide:plus" /> Новый текст</button>
-      <nav v-if="user" class="chat-list" aria-label="История чатов">
-        <div v-for="chat in chats" :key="chat.id" class="chat-row" :class="{ active: current?.id === chat.id }">
-          <button class="chat-item" :disabled="!!busy" @click="openChat(chat.id)">
-            <span><strong>{{ chat.title }}</strong><small>{{ chat.work_type }}</small></span>
-          </button>
-          <button type="button" class="chat-delete" :aria-label="`Удалить чат «${chat.title}»`" :disabled="!!busy" @click="removeChat(chat.id)"><Icon name="lucide:trash-2" /></button>
-        </div>
+
+      <div v-if="error && mobilePanel === 'chats'" class="error-banner drawer-error" role="alert">
+        <Icon name="lucide:circle-alert" /><span>{{ error }}</span>
+        <button type="button" class="icon-button" aria-label="Скрыть сообщение об ошибке" @click="error = ''"><Icon name="lucide:x" /></button>
+      </div>
+
+      <nav class="history" aria-labelledby="history-title" :aria-busy="sessionLoading">
+        <h2 id="history-title"><Icon name="lucide:history" /> История</h2>
+        <div v-if="sessionLoading" class="history-loading" aria-hidden="true"><span /><span /></div>
+        <p v-else-if="!chats.length" class="history-empty">{{ user ? 'Здесь появятся ваши тексты.' : 'Войдите, чтобы сохранять тексты и возвращаться к ним.' }}</p>
+        <ul v-else class="chat-list">
+          <li v-for="chat in chats" :key="chat.id" class="chat-row" :class="{ active: current?.id === chat.id }">
+            <button class="chat-item" :aria-current="current?.id === chat.id ? 'true' : undefined" :disabled="!!busy" @click="openChat(chat.id)">
+              <Icon name="lucide:file-text" />
+              <span><strong :title="chat.title">{{ chat.title }}</strong><small>{{ chat.work_type }}</small></span>
+            </button>
+            <button type="button" class="chat-delete icon-button" :aria-label="`Удалить чат «${chat.title}»`" :disabled="!!busy" @click="removeChat(chat.id)"><Icon name="lucide:trash-2" /></button>
+          </li>
+        </ul>
       </nav>
+
       <div class="account-block">
         <template v-if="user">
-          <span>{{ user.email }}</span>
-          <p>Баланс {{ user.balance_rub.toLocaleString('ru-RU') }} ₽</p>
-          <details class="referral-details">
-            <summary>Пригласить друга</summary>
-            <p>{{ meta?.referral_reward_rub ?? 150 }} ₽ на баланс после первой оплаты друга.<template v-if="meta?.payment_mode === 'mock'"> Сейчас начисления тестовые.</template></p>
-            <label>Ссылка для приглашения<input readonly :value="referralLink" @focus="($event.target as HTMLInputElement).select()"></label>
-            <p>Код приглашения <code>{{ user.referral_code }}</code></p>
+          <details class="profile">
+            <summary>
+              <span class="profile-avatar"><Icon name="lucide:user-round" /></span>
+              <span class="profile-info"><strong :title="user.email">{{ user.email }}</strong><small>Баланс <b>{{ user.balance_rub.toLocaleString('ru-RU') }} ₽</b></small></span>
+              <Icon class="detail-chevron" name="lucide:chevron-down" />
+            </summary>
+            <div class="profile-actions">
+              <details class="referral-details">
+                <summary><Icon name="lucide:gift" /> Пригласить друга <Icon class="detail-chevron" name="lucide:chevron-down" /></summary>
+                <p v-if="meta?.referral_reward_rub != null">{{ meta.referral_reward_rub }} ₽ на баланс после первой оплаты друга.<template v-if="meta?.payment_mode === 'mock'"> Сейчас начисления тестовые.</template></p>
+                <label>Ссылка для приглашения<input readonly :value="referralLink" @focus="($event.target as HTMLInputElement).select()"></label>
+                <p>Код приглашения <code>{{ user.referral_code }}</code></p>
+              </details>
+              <button :disabled="!!busy" @click="logout"><Icon name="lucide:log-out" /> Выйти</button>
+              <button class="danger" :disabled="!!busy" @click="deleteAccount"><Icon name="lucide:user-x" /> Удалить аккаунт</button>
+            </div>
           </details>
-          <button class="delete-account" :disabled="!!busy" @click="deleteAccount"><Icon name="lucide:user-x" /> Удалить аккаунт</button>
-          <button :disabled="!!busy" @click="logout"><Icon name="lucide:log-out" /> Выйти</button>
         </template>
-        <button v-else @click="openAuth()">Войти или зарегистрироваться</button>
-        <NuxtLink to="/privacy"><Icon name="lucide:shield-check" /> Конфиденциальность</NuxtLink>
-        <NuxtLink v-if="meta?.offer_version" to="/offer">Публичная оферта</NuxtLink>
+        <button v-else-if="!sessionLoading" class="guest-login" @click="openAuth()"><Icon name="lucide:user-round" /> Войти в аккаунт</button>
+        <div class="legal-links">
+          <NuxtLink to="/privacy">Конфиденциальность</NuxtLink>
+          <NuxtLink v-if="meta?.offer_version" to="/offer">Публичная оферта</NuxtLink>
+        </div>
       </div>
     </aside>
 
-    <main class="workspace" :class="{ 'mobile-hide': mobilePanel !== 'editor' }">
+    <main class="workspace" :inert="mobilePanel !== 'editor'">
       <header class="workspace-head">
-        <div><span class="status-dot" /> {{ busy || 'Готов к работе' }}</div>
-        <div class="workspace-actions">
-          <button type="button" class="text-action" @click="guideDialog?.showModal()">Как пользоваться</button>
-          <button v-if="!user" type="button" class="text-action" @click="openAuth()">Войти</button>
-          <div class="downloads" v-if="lastAssistant && current">
-            <a :href="writer.download(current.id, 'docx')"><Icon name="lucide:file-text" /> Скачать Word</a>
+        <div class="workspace-actions workspace-leading">
+          <button ref="historyTrigger" type="button" class="icon-button history-trigger" aria-label="История" aria-controls="history-panel" :aria-expanded="mobilePanel === 'chats'" @click="mobilePanel = 'chats'"><Icon name="lucide:panel-left" /></button>
+          <strong class="mobile-brand">Авторская</strong>
+          <div class="workspace-status" :class="{ 'is-busy': busy }" role="status">
+            <Icon v-if="busy" name="lucide:loader-circle" class="spin" />
+            <span v-else class="status-dot" />
+            <span>{{ busy || 'Готов к работе' }}</span>
           </div>
+        </div>
+        <div class="workspace-actions">
+          <a v-if="lastAssistant && current" class="toolbar-action download-action" :href="writer.download(current.id, 'docx')" aria-label="Скачать Word"><Icon name="lucide:download" /><span>Скачать Word</span></a>
+          <button type="button" class="toolbar-action help-action" aria-label="Как пользоваться" @click="guideDialog?.showModal()"><Icon name="lucide:circle-help" /><span>Как пользоваться</span></button>
+          <button v-if="!user && !sessionLoading" type="button" class="toolbar-action login-action" @click="openAuth()">Войти</button>
+          <button ref="settingsTrigger" type="button" class="toolbar-action settings-trigger" aria-label="Параметры" aria-controls="settings-panel" :aria-expanded="mobilePanel === 'settings'" @click="mobilePanel = 'settings'"><Icon name="lucide:sliders-horizontal" /><span>Параметры</span></button>
         </div>
       </header>
 
-      <section class="manuscript">
-        <div v-if="!current?.history.length" class="empty-state">
-          <div class="folio"><Icon name="lucide:file-pen-line" /></div>
-          <h1>Что нужно написать?</h1>
-          <p>Укажите тему, выберите тип и объём работы, затем отправьте задание для расчёта стоимости. Для курсовой или дипломной вы сможете проверить план и выбрать, какие разделы написать.</p>
-          <div class="prompt-chips"><button @click="setExample('Эссе')">Пример эссе</button><button @click="setExample('Курсовая работа')">Пример курсовой</button></div>
-        </div>
-        <article v-for="(message, index) in current?.history" :key="index" class="message" :class="message.role">
-          <div class="message-label">{{ message.role === 'user' ? 'Вы' : 'Авторская' }}</div>
-          <div class="markdown" v-html="messageHtml(message.content)" />
-        </article>
-        <article v-if="selectedSectionText && !current?.lw.final" class="message assistant">
-          <div class="message-label">Готовый раздел</div>
-          <div class="markdown" v-html="messageHtml(selectedSectionText)" />
-        </article>
-      </section>
+      <div class="workspace-body" :class="{ 'is-drafting': !activeConversation }">
+        <section v-if="!activeConversation" class="empty-state content-column" aria-labelledby="welcome-title">
+          <div class="folio" aria-hidden="true"><Icon name="lucide:file-pen-line" /></div>
+          <h1 id="welcome-title">Что нужно написать?</h1>
+          <p>Опишите задачу, выберите тип и объём работы. Вы увидите стоимость до оплаты, а для курсовой или дипломной сможете проверить план и выбрать разделы.</p>
+          <div class="prompt-chips">
+            <button type="button" @click="setExample('Эссе')"><Icon name="lucide:file-text" /> Пример эссе <Icon name="lucide:arrow-up-right" /></button>
+            <button type="button" @click="setExample('Курсовая работа')"><Icon name="lucide:book-open" /> Пример курсовой <Icon name="lucide:arrow-up-right" /></button>
+          </div>
+        </section>
 
-      <div v-if="error" class="error-banner"><Icon name="lucide:circle-alert" /><span>{{ error }}</span><button @click="error=''">×</button></div>
-      <form class="composer" @submit.prevent="send">
-        <textarea v-model="prompt" aria-label="Задание" rows="2" :placeholder="isLong ? 'Тема, задание или правки к плану…' : 'Тема, задача или правки…'" @keydown.meta.enter.prevent="send" @keydown.ctrl.enter.prevent="send" />
-        <div class="composer-foot"><span>Ctrl/⌘ + Enter</span><button type="submit" aria-label="Отправить задание" :disabled="!!busy || !prompt.trim()"><Icon v-if="busy" name="lucide:loader-circle" class="spin" /><svg v-else viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button></div>
-      </form>
+        <section v-else ref="manuscript" class="manuscript" aria-label="Переписка и готовый текст" tabindex="0">
+          <div class="content-column">
+            <article v-for="(message, index) in current?.history" :key="index" class="message" :class="message.role">
+              <div class="message-label"><Icon :name="message.role === 'user' ? 'lucide:user-round' : 'lucide:file-pen-line'" /> {{ message.role === 'user' ? 'Вы' : 'Авторская' }}</div>
+              <div class="markdown" v-html="messageHtml(message.content)" />
+            </article>
+            <article v-if="selectedSectionText && !current?.lw.final" class="message assistant selected-section" tabindex="-1">
+              <div class="message-label"><Icon name="lucide:file-check-2" /> Готовый раздел</div>
+              <div class="markdown" v-html="messageHtml(selectedSectionText)" />
+            </article>
+          </div>
+        </section>
+
+        <div class="composer-dock">
+          <div v-if="error && !checkout && mobilePanel === 'editor'" class="error-banner content-column" role="alert">
+            <Icon name="lucide:circle-alert" /><span>{{ error }}</span>
+            <button type="button" class="icon-button" aria-label="Скрыть сообщение об ошибке" @click="error = ''"><Icon name="lucide:x" /></button>
+          </div>
+          <form class="composer content-column" :aria-busy="quoting" @submit.prevent="send">
+            <textarea ref="composerInput" v-model="prompt" aria-label="Задание" rows="2" :placeholder="isLong ? 'Тема, задание или правки к плану…' : 'Опишите тему, задачу или правки…'" @keydown.meta.enter.prevent="send" @keydown.ctrl.enter.prevent="send" />
+            <div class="composer-foot">
+              <span class="shortcut" aria-label="Сочетание клавиш Control или Command и Enter"><kbd>Ctrl / ⌘</kbd><span>+</span><kbd>Enter</kbd></span>
+              <button class="composer-submit" type="submit" :disabled="!!busy || !prompt.trim()">
+                {{ quoting ? 'Рассчитываем…' : 'Рассчитать стоимость' }}
+                <Icon :name="quoting ? 'lucide:loader-circle' : 'lucide:arrow-up-right'" :class="{ spin: quoting }" />
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
     </main>
 
-    <aside class="settings-panel" :class="{ 'mobile-show': mobilePanel === 'settings' }">
-      <div class="settings-title"><div><h2>Параметры</h2><p>Настройте форму и голос текста</p></div><button class="mobile-close" @click="mobilePanel='editor'">×</button></div>
-      <label>Модель
-        <select v-model="settings.model">
-          <option v-for="(model, id) in meta?.models" :key="id" :value="id">{{ model.label }} — {{ model.tier }}</option>
-        </select>
-        <small class="model-rate">Стоимость модели войдёт в заказ.</small>
-      </label>
-      <label>Тип работы<select v-model="settings.work_type"><option v-for="(_, name) in meta?.work_types" :key="name">{{ name }}</option></select><small>{{ meta?.work_types?.[settings.work_type] }}</small></label>
-      <div class="field-row"><label>Язык<select v-model="settings.language"><option v-for="lang in meta?.languages" :key="lang">{{ lang }}</option></select></label><label>Объём, страниц<input v-model.number="selectedPages" type="number" min="1" :max="isLong ? 115 : 18"><small>≈ {{ selectedWords.toLocaleString('ru-RU') }} слов</small></label></div>
+    <aside
+      id="settings-panel"
+      class="settings-panel"
+      :class="{ 'drawer-open': mobilePanel === 'settings' }"
+      :role="settingsDrawer ? 'dialog' : undefined"
+      :aria-modal="settingsDrawer && mobilePanel === 'settings' ? true : undefined"
+      aria-labelledby="settings-title"
+      :inert="mobilePanel === 'chats'"
+    >
+      <div class="settings-title">
+        <div><h2 id="settings-title">Параметры</h2><p>Настройте будущий текст</p></div>
+        <button ref="settingsClose" class="icon-button drawer-close" type="button" aria-label="Закрыть параметры" @click="closePanel"><Icon name="lucide:x" /></button>
+        <span class="settings-mark" aria-hidden="true"><Icon name="lucide:sliders-horizontal" /></span>
+      </div>
+      <div v-if="error && mobilePanel === 'settings'" class="error-banner drawer-error" role="alert">
+        <Icon name="lucide:circle-alert" /><span>{{ error }}</span>
+        <button type="button" class="icon-button" aria-label="Скрыть сообщение об ошибке" @click="error = ''"><Icon name="lucide:x" /></button>
+      </div>
+      <div class="settings-content">
+        <section class="settings-group" aria-labelledby="model-title">
+          <h3 id="model-title"><Icon name="lucide:cpu" /> Модель</h3>
+          <label>
+            <select v-model="settings.model" aria-labelledby="model-title" :disabled="!meta" :aria-describedby="meta?.models?.[settings.model] ? 'model-tier' : undefined">
+              <option v-if="!meta" :value="settings.model">{{ sessionLoading ? 'Загрузка…' : 'Модели недоступны' }}</option>
+              <option v-for="(model, id) in meta?.models" :key="id" :value="id">{{ model.label }} — {{ model.tier }}</option>
+            </select>
+            <small v-if="meta?.models?.[settings.model]" id="model-tier">{{ meta.models[settings.model].tier }}. Стоимость войдёт в заказ.</small>
+          </label>
+        </section>
+        <section class="settings-group" aria-labelledby="document-title">
+          <h3 id="document-title"><Icon name="lucide:file-text" /> Документ</h3>
+          <label>
+            Тип работы
+            <select v-model="settings.work_type" :disabled="!meta" :aria-describedby="meta ? 'work-description' : undefined">
+              <option v-if="!meta">{{ settings.work_type }}</option>
+              <option v-for="(_, name) in meta?.work_types" :key="name">{{ name }}</option>
+            </select>
+            <small v-if="meta" id="work-description">{{ meta.work_types[settings.work_type] }}</small>
+          </label>
+          <div class="field-row">
+            <label>
+              Язык
+              <select v-model="settings.language" :disabled="!meta">
+                <option v-if="!meta">{{ settings.language }}</option>
+                <option v-for="lang in meta?.languages" :key="lang">{{ lang }}</option>
+              </select>
+            </label>
+            <label>
+              Объём, страниц
+              <input v-model.number="selectedPages" type="number" min="1" :max="isLong ? 115 : 18" aria-describedby="word-count">
+              <small id="word-count">≈ {{ selectedWords.toLocaleString('ru-RU') }} слов</small>
+            </label>
+          </div>
 
-      <template v-if="isLong">
-        <div v-if="current?.lw?.plan" class="plan-card">
-          <div class="plan-head"><strong>План готов</strong><span>{{ writtenCount }}/{{ writable }} разделов</span></div>
-          <ol><li v-for="(item, i) in current.lw.plan" :key="i" :class="{ chapter: item.level === 1 }"><span>{{ item.title }}</span><small v-if="item.words">{{ item.words }}</small></li></ol>
-          <button v-if="!current.lw.final" class="primary-action" :disabled="!!busy" @click="writeWork()">{{ writtenCount ? 'Продолжить работу' : 'Написать по плану' }}</button>
-          <template v-if="!current.lw.final">
-            <label>Отдельный раздел<select v-model="sectionIndex" :disabled="!!busy"><option :value="undefined">Выберите раздел</option><template v-for="(item, i) in current.lw.plan" :key="i"><option v-if="item.words" :value="i">{{ item.title }}{{ current.lw.written?.[i] ? ' (готов)' : '' }}</option></template></select></label>
-            <button v-if="sectionIndex !== undefined && !selectedSectionText" class="text-action" :disabled="!!busy" @click="writeWork([sectionIndex])">Написать выбранный раздел</button>
-            <button v-if="selectedSectionText" class="text-action" @click="mobilePanel = 'editor'">Показать в редакторе</button>
+          <template v-if="isLong">
+            <div v-if="current?.lw?.plan" class="plan-card">
+              <div class="plan-head" role="status"><strong>План готов</strong><span>{{ writtenCount }}/{{ writable }} разделов</span></div>
+              <ol>
+                <li v-for="(item, i) in current.lw.plan" :key="i" :class="{ chapter: item.level === 1 }">
+                  <span>{{ item.title }}</span><small v-if="item.words">{{ item.words }}</small>
+                </li>
+              </ol>
+              <template v-if="!current.lw.final">
+                <button class="primary-action" :disabled="!!busy" @click="writeWork()">{{ writtenCount ? 'Продолжить работу' : 'Написать по плану' }}</button>
+                <label>
+                  Отдельный раздел
+                  <select v-model="sectionIndex" :disabled="!!busy">
+                    <option :value="undefined">Выберите раздел</option>
+                    <template v-for="(item, i) in current.lw.plan" :key="i">
+                      <option v-if="item.words" :value="i">{{ item.title }}{{ current.lw.written?.[i] ? ' (готов)' : '' }}</option>
+                    </template>
+                  </select>
+                </label>
+                <button v-if="sectionIndex !== undefined && !selectedSectionText" class="text-action" :disabled="!!busy" @click="writeWork([sectionIndex])">Написать выбранный раздел</button>
+                <button v-if="selectedSectionText" class="text-action" @click="showSelectedSection">Показать в редакторе</button>
+              </template>
+              <template v-else>
+                <label>
+                  Раздел для правки
+                  <select v-model.number="revision.index">
+                    <option v-for="(item, i) in current.lw.plan" v-show="item.words" :key="i" :value="i" :disabled="!item.words">{{ item.title }}</option>
+                  </select>
+                </label>
+                <label>Что изменить<textarea v-model="revision.instruction" rows="3" /></label>
+                <button class="primary-action" :disabled="!!busy" @click="revise">Переписать раздел</button>
+              </template>
+              <button class="text-action danger" :disabled="!!busy" @click="resetWork">Сбросить план</button>
+            </div>
+            <template v-else>
+              <label>
+                План
+                <select v-model="settings.plan_mode">
+                  <option value="auto">Составить автоматически</option>
+                  <option value="given">У меня есть готовый</option>
+                </select>
+              </label>
+              <label v-if="settings.plan_mode === 'given'">Ваш план<textarea v-model="settings.given_plan" rows="5" /></label>
+            </template>
+            <label>Данные для практической части<textarea v-model="settings.user_data" rows="4" placeholder="Показатели, выдержки, цифры…" /></label>
           </template>
-          <template v-else><label>Раздел для правки<select v-model.number="revision.index"><option v-for="(item, i) in current.lw.plan" v-show="item.words" :key="i" :value="i" :disabled="!item.words">{{ item.title }}</option></select></label><label>Что изменить<textarea v-model="revision.instruction" rows="3" /></label><button class="primary-action" :disabled="!!busy" @click="revise">Переписать раздел</button></template>
-          <button class="text-action danger" :disabled="!!busy" @click="resetWork">Сбросить план</button>
-        </div>
-        <template v-else><label>План<select v-model="settings.plan_mode"><option value="auto">Составить автоматически</option><option value="given">У меня есть готовый</option></select></label><label v-if="settings.plan_mode === 'given'">Ваш план<textarea v-model="settings.given_plan" rows="5" /></label></template>
-        <label>Данные для практической части<textarea v-model="settings.user_data" rows="4" placeholder="Показатели, выдержки, цифры…" /></label>
-      </template>
-      <label class="toggle"><input :checked="settings.live_style_enabled" type="checkbox" @change="setLiveStyle"><span /> Живой авторский стиль</label>
-      <details v-if="settings.live_style_enabled" class="live-style-details">
-        <summary>Промпт живого стиля</summary>
-        <textarea v-model="settings.live_style" aria-label="Промпт живого стиля" rows="7" />
-      </details>
-
-      <button class="section-toggle" @click="advanced = !advanced"><span><Icon name="lucide:pen-tool" /> Стиль и источники</span><Icon :name="advanced ? 'lucide:chevron-up' : 'lucide:chevron-down'" /></button>
-      <div v-if="advanced" class="advanced-fields">
-        <label>Стиль и тон<input v-model="settings.style" placeholder="академический, живой…"></label>
-        <label>Образец вашего стиля<textarea v-model="settings.style_sample" rows="4" /></label>
-        <label>Дополнительные требования<textarea v-model="settings.extra" rows="3" /></label>
-        <label class="toggle"><input v-model="settings.use_search" type="checkbox"><span /> Веб-поиск источников</label>
-        <label>Ссылки, по одной в строке<textarea v-model="linksText" rows="4" placeholder="https://…" /></label>
-        <label>Переработка источников — {{ settings.rewrite_level }}%<input v-model.number="settings.rewrite_level" type="range" min="50" max="100"></label>
+        </section>
+        <section class="settings-group" aria-labelledby="style-title">
+          <h3 id="style-title"><Icon name="lucide:pen-line" /> Стиль</h3>
+          <label class="toggle live-toggle">
+            <span>Живой авторский стиль</span>
+            <input :checked="settings.live_style_enabled" type="checkbox" role="switch" @change="setLiveStyle">
+          </label>
+          <details v-if="settings.live_style_enabled" class="setting-details">
+            <summary>Промпт живого стиля <Icon class="detail-chevron" name="lucide:chevron-down" /></summary>
+            <textarea v-model="settings.live_style" aria-label="Промпт живого стиля" rows="7" />
+          </details>
+          <details class="setting-details">
+            <summary>Дополнительные настройки <Icon class="detail-chevron" name="lucide:chevron-down" /></summary>
+            <label>Стиль и тон<input v-model="settings.style" placeholder="академический, живой…"></label>
+            <label>Образец вашего стиля<textarea v-model="settings.style_sample" rows="4" /></label>
+            <label>Дополнительные требования<textarea v-model="settings.extra" rows="3" /></label>
+          </details>
+        </section>
+        <section class="settings-group" aria-labelledby="sources-title">
+          <h3 id="sources-title"><Icon name="lucide:link" /> Источники</h3>
+          <details class="setting-details">
+            <summary>Поиск и ссылки <Icon class="detail-chevron" name="lucide:chevron-down" /></summary>
+            <label class="toggle"><span>Веб-поиск источников</span><input v-model="settings.use_search" type="checkbox" role="switch"></label>
+            <label>Ссылки, по одной в строке<textarea v-model="linksText" rows="4" placeholder="https://…" /></label>
+            <label>Переработка источников — {{ settings.rewrite_level }}%<input v-model.number="settings.rewrite_level" type="range" min="50" max="100"></label>
+          </details>
+        </section>
       </div>
     </aside>
 
-    <div v-if="checkout" class="checkout-backdrop" @click.self="!busy && (checkout = null)">
-      <section class="checkout-sheet" role="dialog" aria-modal="true" aria-labelledby="checkout-title">
-        <button class="checkout-close" aria-label="Закрыть" :disabled="!!busy" @click="checkout = null">×</button>
+    <dialog ref="checkoutDialog" class="checkout-sheet app-dialog" aria-labelledby="checkout-title" @cancel.prevent="dismissCheckout" @click.self="dismissCheckout">
+      <div v-if="checkout" class="checkout-content">
+        <button type="button" class="dialog-close icon-button" aria-label="Закрыть" :disabled="!!busy" @click="dismissCheckout"><Icon name="lucide:x" /></button>
         <div class="checkout-mark"><Icon name="lucide:receipt-text" /></div>
         <h2 id="checkout-title">Заказ готов к оплате</h2>
         <p class="checkout-topic">{{ checkout.prompt }}</p>
@@ -411,11 +643,11 @@ onMounted(async () => {
         <p v-if="checkout.order.payment_mode === 'mock'" class="checkout-note"><Icon name="lucide:flask-conical" /> Тестовый режим — деньги не списываются</p>
         <button v-if="checkout.order.status === 'payment_pending'" class="text-action" :disabled="!!busy" @click="restorePayment">Проверить оплату</button>
         <p v-if="checkout.order.payment_mode === 'external' && remainingPrice > 0" class="checkout-note">Оплата картой пока недоступна.</p>
-      </section>
-    </div>
+      </div>
+    </dialog>
   </div>
   <dialog ref="guideDialog" class="app-dialog guide-dialog" aria-labelledby="guide-title">
-    <button type="button" class="checkout-close" aria-label="Закрыть" @click="guideDialog?.close()">×</button>
+    <button type="button" class="dialog-close icon-button" aria-label="Закрыть" @click="guideDialog?.close()"><Icon name="lucide:x" /></button>
     <h2 id="guide-title">Как подготовить работу</h2>
     <ol>
       <li><strong>Сформулируйте задачу.</strong> Укажите тему, дисциплину и требования преподавателя, чтобы результат соответствовал заданию.</li>

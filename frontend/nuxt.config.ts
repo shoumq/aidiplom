@@ -2,7 +2,7 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-05-15',
   devtools: { enabled: false },
   modules: ['@nuxt/icon'],
-  css: ['~/assets/css/main.css', '~/assets/css/logo.css'],
+  css: ['~/assets/css/main.css', '~/assets/css/dialogs.css', '~/assets/css/legal.css'],
   icon: { serverBundle: { collections: ['lucide'] } },
   runtimeConfig: { apiUpstream: 'http://127.0.0.1:8000', public: {
     apiBase: process.env.NUXT_PUBLIC_API_BASE || '/api',
@@ -10,5 +10,5 @@ export default defineNuxtConfig({
     operatorEmail: process.env.NUXT_PUBLIC_OPERATOR_EMAIL || '[Укажите email оператора]',
     operatorAddress: process.env.NUXT_PUBLIC_OPERATOR_ADDRESS || '[Укажите адрес оператора]'
   } },
-  app: { head: { title: 'Авторская — Writer Agent', meta: [{ name: 'description', content: 'Редакторская среда для учебных и авторских работ' }], link: [{ rel: 'icon', type: 'image/png', href: '/avtorskaya-logo.png' }] } }
+  app: { head: { htmlAttrs: { lang: 'ru' }, viewport: 'width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content', title: 'Авторская — Writer Agent', meta: [{ name: 'description', content: 'Редакторская среда для учебных и авторских работ' }], link: [{ rel: 'icon', type: 'image/png', href: '/avtorskaya-mark.png' }] } }
 })
