@@ -434,10 +434,11 @@ onBeforeUnmount(() => {
         <div class="workspace-actions workspace-leading">
           <button ref="historyTrigger" type="button" class="icon-button history-trigger" aria-label="История" aria-controls="history-panel" :aria-expanded="mobilePanel === 'chats'" @click="mobilePanel = 'chats'"><Icon name="lucide:panel-left" /></button>
           <strong class="mobile-brand">Авторская</strong>
-          <div class="workspace-status" :class="{ 'is-busy': busy }" role="status">
-            <Icon v-if="busy" name="lucide:loader-circle" class="spin" />
-            <span v-else class="status-dot" />
-            <span>{{ busy || 'Готов к работе' }}</span>
+          <div class="workspace-status" role="status">
+            <template v-if="busy">
+              <Icon name="lucide:loader-circle" class="spin" />
+              <span>{{ busy }}</span>
+            </template>
           </div>
         </div>
         <div class="workspace-actions">
@@ -450,7 +451,6 @@ onBeforeUnmount(() => {
 
       <div class="workspace-body" :class="{ 'is-drafting': !activeConversation }">
         <section v-if="!activeConversation" class="empty-state content-column" aria-labelledby="welcome-title">
-          <div class="folio" aria-hidden="true"><Icon name="lucide:file-pen-line" /></div>
           <h1 id="welcome-title">Что нужно написать?</h1>
           <p>Опишите задачу, выберите тип и объём работы. Вы увидите стоимость до оплаты, а для курсовой или дипломной сможете проверить план и выбрать разделы.</p>
           <div class="prompt-chips">
@@ -624,7 +624,6 @@ onBeforeUnmount(() => {
     <dialog ref="checkoutDialog" class="checkout-sheet app-dialog" aria-labelledby="checkout-title" @cancel.prevent="dismissCheckout" @click.self="dismissCheckout">
       <div v-if="checkout" class="checkout-content">
         <button type="button" class="dialog-close icon-button" aria-label="Закрыть" :disabled="!!busy" @click="dismissCheckout"><Icon name="lucide:x" /></button>
-        <div class="checkout-mark"><Icon name="lucide:receipt-text" /></div>
         <h2 id="checkout-title">Заказ готов к оплате</h2>
         <p class="checkout-topic">{{ checkout.prompt }}</p>
         <dl class="checkout-lines">

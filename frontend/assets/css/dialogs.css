@@ -39,7 +39,6 @@
 
 .checkout-sheet { padding: 0; }
 .checkout-content { padding: var(--space-6); }
-.checkout-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: var(--space-4); border-radius: var(--radius-control); color: var(--deep); background: var(--soft); font-size: 20px; }
 
 .checkout-topic { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .checkout-lines { margin: 0; padding: var(--space-3) 0; border-block: 1px solid var(--line); }
