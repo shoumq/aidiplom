@@ -1,3 +1,4 @@
+from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from backend import yookassa
 import asyncio
@@ -16,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -42,6 +43,7 @@ ALLOW_MOCK_PAY = os.getenv("ALLOW_MOCK_PAY", "1") == "1"
 ALLOWED_ORIGINS = {value.strip() for value in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",") if value.strip()}
 DATA_RETENTION_DAYS = int(os.getenv("DATA_RETENTION_DAYS", "365"))
 DELETED_CHAT_RETENTION = 14 * 24 * 60 * 60
+FREE_EDITS = 3
 REFERRAL_REWARD_RUB = 150
 LEGAL_DIR = Path(os.getenv("LEGAL_DIR", "/app/legal"))
 PRIVACY_VERSION = "2026-10-29"
@@ -165,7 +167,7 @@ class WriteRequest(BaseModel):
 
 
 class ReviseRequest(BaseModel):
-    section_index: int
+    section_index: int | None = Field(default=None, ge=0)
     instruction: str = Field(min_length=1, max_length=10000)
     settings: Settings
 
@@ -184,12 +186,13 @@ class PaymentRequest(BaseModel):
     credit_rub: int = Field(default=0, ge=0)
 
 
+@contextmanager
 def _auth_connection():
     AUTH_DB.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(AUTH_DB)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    return connection
+    with closing(sqlite3.connect(AUTH_DB)) as connection, connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        yield connection
 
 
 def _init_auth():
@@ -449,7 +452,7 @@ def _quote(settings: Settings):
             *(["План и последовательная подготовка разделов"] if settings.work_type in LONG_WORKS else []),
             *(["Поиск источников и проверка ссылок"] if settings.use_search else []),
             "Готовый файл Word",
-            "Сохранение результата и правки разделов",
+            "Сохранение результата и три бесплатные правки на чат",
         ],
     }
 
@@ -484,7 +487,7 @@ def _paid_order(order_id: str, user_id: str, chat_id: str, prompt: str, settings
             _order_available(connection, order_id)
     if not row or row["chat_id"] != chat_id:
         raise HTTPException(404, "Заказ не найден")
-    if row["status"] not in ("paid", "generating"):
+    if row["status"] not in ("paid", "generating", "completed"):
         raise HTTPException(402, "Сначала оплатите заказ")
     if row["prompt"] != prompt or row["settings_json"] != _settings_json(settings):
         raise HTTPException(409, "Параметры заказа изменились. Рассчитайте стоимость заново")
@@ -515,9 +518,19 @@ def _save():
     temporary.replace(STORE)
 
 
+def _store_chat(chat):
+    previous = CHATS[chat["id"]]
+    CHATS[chat["id"]] = chat
+    try:
+        _save()
+    except Exception:
+        CHATS[chat["id"]] = previous
+        raise
+
+
 def _new_chat(user_id: str, work_type="Эссе"):
     cid = uuid.uuid4().hex[:8]
-    CHATS[cid] = {"id": cid, "user_id": user_id, "title": "Новый чат", "work_type": work_type, "history": [], "fetched": {}, "lw": {}, "created_at": int(time.time()), "updated_at": int(time.time())}
+    CHATS[cid] = {"id": cid, "user_id": user_id, "title": "Новый чат", "work_type": work_type, "free_edits_remaining": FREE_EDITS, "history": [], "fetched": {}, "lw": {}, "created_at": int(time.time()), "updated_at": int(time.time())}
     _save()
     return CHATS[cid]
 
@@ -525,6 +538,7 @@ def _new_chat(user_id: str, work_type="Эссе"):
 def _chat(cid: str, user_id: str):
     if cid not in CHATS or CHATS[cid].get("user_id") != user_id or CHATS[cid].get("deleted_at"):
         raise HTTPException(404, "Чат не найден")
+    CHATS[cid].setdefault("free_edits_remaining", FREE_EDITS)
     CHATS[cid]["updated_at"] = int(time.time())
     return CHATS[cid]
 
@@ -628,6 +642,25 @@ def fetch_url(url: str, limit=12000):
         return None, "Не удалось безопасно загрузить источник"
 
 
+def _check_generation_balance():
+    key = os.getenv("AITUNNEL_API_KEY")
+    unavailable = "Генерация временно недоступна. Оплата не выполнена. Попробуйте позже."
+    if not key:
+        raise HTTPException(503, unavailable)
+    try:
+        response = requests.get(f"{BASE_URL}/aitunnel/balance", headers={"Authorization": f"Bearer {key}"},
+                                timeout=(3, 5), allow_redirects=False)
+        response.raise_for_status()
+        data = response.json()
+        amounts = [Decimal(str(data["balance"]))]
+        if data.get("budget") is not None:
+            amounts.append(Decimal(str(data["budget"])))
+        if any(not amount.is_finite() or amount <= 0 for amount in amounts):
+            raise HTTPException(503, unavailable)
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, InvalidOperation) as exc:
+        raise HTTPException(503, unavailable) from exc
+
+
 def _client(settings: Settings):
     key = os.getenv("AITUNNEL_API_KEY", "")
     if not key:
@@ -646,19 +679,32 @@ def _error_detail(exc: Exception):
     return f"{name}: {message}"
 
 
+def _has_generated_text(text):
+    return bool(text and any(character.isalnum() for character in text))
+
+
 def run_model(settings: Settings, system: str, messages: list[dict], use_search=None):
     kwargs: dict[str, Any] = {"model": settings.model, "max_tokens": 8000, "messages": [{"role": "system", "content": system}, *messages]}
     if settings.use_search if use_search is None else use_search:
         kwargs["tools"] = [{"type": "aitunnel:web_search", "parameters": {"max_results": 5, "max_uses": 5}}]
     client = _client(settings)
-    try:
-        response = client.chat.completions.create(**kwargs)
-    except (BadRequestError, PermissionDeniedError):
-        if "tools" not in kwargs:
-            raise
+    while True:
+        try:
+            response = client.chat.completions.create(**kwargs)
+        except (BadRequestError, PermissionDeniedError):
+            if "tools" not in kwargs:
+                raise
+        else:
+            choice = response.choices[0] if response.choices else None
+            if choice and choice.finish_reason in ("length", "content_filter"):
+                raise ValueError(f"Модель прервала ответ: {choice.finish_reason}")
+            if choice and _has_generated_text(choice.message.content) and choice.finish_reason != "tool_calls":
+                break
+            if "tools" not in kwargs:
+                raise ValueError("Модель не вернула текст")
+        # A provider may return only a tool call or an empty response after search.
         kwargs.pop("tools")
-        response = client.chat.completions.create(**kwargs)
-    message = response.choices[0].message
+    message = choice.message
     cites = {}
     for annotation in getattr(message, "annotations", None) or []:
         citation = getattr(annotation, "url_citation", None)
@@ -771,6 +817,8 @@ def gen_section(s, prompt, words):
     text, cites = run_model(s, build_system(s, words, True), [{"role": "user", "content": prompt}])
     body, _, summary = text.partition(SUMMARY_MARK)
     body = re.sub(r"^\s*#+ .*\n+", "", body.strip()).strip()
+    if not _has_generated_text(body):
+        raise ValueError("Модель вернула пустой раздел")
     return body, summary.strip() or body[:300], cites
 
 
@@ -1181,6 +1229,18 @@ def pay_order(order_id: str, body: PaymentRequest | None = None, user=Depends(cu
             raise HTTPException(404, "Заказ не найден")
         _chat(row["chat_id"], user["id"])
         _order_available(connection, order_id)
+        if row["status"] == "awaiting_payment":
+            if row["expires_at"] < now:
+                raise HTTPException(409, "Срок действия цены истёк. Рассчитайте стоимость заново")
+            other = connection.execute(
+                "SELECT 1 FROM orders WHERE chat_id=? AND id<>? AND status IN ('payment_pending','paid','generating')",
+                (row["chat_id"], order_id),
+            ).fetchone()
+            if other:
+                raise HTTPException(409, "В чате уже есть незавершённый заказ. Откройте чат, чтобы продолжить.")
+            if row["work_type"] in LONG_WORKS and CHATS[row["chat_id"]]["lw"].get("final"):
+                raise HTTPException(409, "Для новой работы откройте новый чат")
+            _check_generation_balance()
         if yookassa.configured() or row["status"] == "payment_pending":
             return _yookassa_pay(connection, row, payment, user)
         if row["status"] == "expired" or (row["status"] == "awaiting_payment" and row["expires_at"] < now):
@@ -1226,9 +1286,47 @@ def create_chat(body: ChatCreate, user=Depends(current_user)):
     with LOCK: return _new_chat(user["id"], body.work_type)
 
 
+def _empty_reply_prompt(chat):
+    history = chat["history"]
+    if len(history) < 2:
+        return None
+    prompt, reply = history[-2:]
+    if (prompt["role"] == "user" and reply["role"] == "assistant"
+            and not _has_generated_text(reply["content"]) and not reply.get("order_id")):
+        return prompt["content"].strip()
+    return None
+
+
 @app.get("/api/chats/{cid}")
 def get_chat(cid: str, user=Depends(current_user)):
-    with LOCK: return _chat(cid, user["id"])
+    with LOCK, _auth_connection() as connection:
+        chat = _chat(cid, user["id"])
+        lw = chat["lw"]
+        if lw.get("final") and lw.get("order_id") and all(
+            not section["words"] or str(index) in lw.get("written", {})
+            for index, section in enumerate(lw["plan"])
+        ):
+            connection.execute(
+                "UPDATE orders SET status='completed' WHERE id=? AND user_id=? AND chat_id=? AND status='generating'",
+                (lw["order_id"], user["id"], cid),
+            )
+        pending = connection.execute(
+            """SELECT id FROM orders WHERE chat_id=? AND user_id=? AND status IN ('payment_pending','paid','generating')
+               AND id<>? ORDER BY created_at DESC LIMIT 1""",
+            (cid, user["id"], chat["lw"].get("order_id", "")),
+        ).fetchone()
+        pending_order_id = pending["id"] if pending else None
+        if not pending and not lw.get("plan") and (prompt := _empty_reply_prompt(chat)):
+            # Legacy short replies were saved without an order ID, even when empty.
+            matches = connection.execute(
+                """SELECT id, work_type FROM orders WHERE chat_id=? AND user_id=? AND prompt=?
+                   AND status='completed' AND paid_at IS NOT NULL AND settings_json<>'' LIMIT 2""",
+                (cid, user["id"], prompt),
+            ).fetchall()
+            if len(matches) == 1 and matches[0]["work_type"] not in LONG_WORKS:
+                pending_order_id = matches[0]["id"]
+                connection.execute("UPDATE orders SET status='paid' WHERE id=?", (pending_order_id,))
+        return {**chat, "pending_order_id": pending_order_id}
 
 
 @app.delete("/api/chats/{cid}", status_code=204)
@@ -1247,14 +1345,26 @@ def send_message(cid: str, body: PromptRequest, request: Request, user=Depends(c
     _rate_limit(request, "generate", user["id"], 12, 60 * 60)
     _validate_settings(body.settings)
     with LOCK:
-        chat = _chat(cid, user["id"]); s = body.settings
-        _paid_order(body.order_id, user["id"], cid, body.prompt.strip(), s)
+        chat = deepcopy(_chat(cid, user["id"]))
+        s = body.settings
+        order = _paid_order(body.order_id, user["id"], cid, body.prompt.strip(), s)
+        if order["status"] == "completed":
+            return chat
+        if chat["lw"].get("order_id") == body.order_id:
+            return chat
+        if any(m.get("order_id") == body.order_id and _has_generated_text(m["content"])
+               for m in chat["history"] if m["role"] == "assistant"):
+            _set_order_status(body.order_id, "completed")
+            return chat
         _set_order_status(body.order_id, "generating")
         chat["work_type"] = s.work_type
         new_urls = [url for url in s.links if url.startswith("http") and url not in chat["fetched"]]
         for url in new_urls:
             chat["fetched"][url] = list(fetch_url(url))
         api_text = body.prompt
+        if s.work_type not in LONG_WORKS and _empty_reply_prompt(chat) == body.prompt.strip():
+            api_text = chat["history"][-2]["api"]
+            del chat["history"][-2:]
         if new_urls:
             blocks = [f'<source url="{url}" title="{chat["fetched"][url][0] or url}">\n{chat["fetched"][url][1]}\n</source>' for url in new_urls]
             api_text = "Материалы от пользователя:\n" + "\n".join(blocks) + "\n\nЗадача:\n" + body.prompt
@@ -1269,16 +1379,18 @@ def send_message(cid: str, body: PromptRequest, request: Request, user=Depends(c
                 total = sum(x["words"] for x in plan)
                 answer = f"**План работы**\n\n{plan_markdown(plan)}\n\nСумма по плану: ~{total} слов. Правки плана пиши сюда же. Когда план устраивает, жми «Написать работу по плану» в сайдбаре."
             else:
+                chat["lw"] = {}
                 messages = [{"role": m["role"], "content": m["api"]} for m in chat["history"]]
                 answer, cites = run_model(s, build_system(s), messages)
                 if cites: answer += "\n\n---\n**Ссылки из веб-поиска:**\n" + "\n".join(f"- [{t}]({u})" for u, t in cites.items())
-            chat["history"].append({"role": "assistant", "content": answer, "api": answer})
+            chat["history"].append({"role": "assistant", "content": answer, "api": answer, "order_id": body.order_id})
+            _store_chat(chat)
             if s.work_type not in LONG_WORKS:
                 _set_order_status(body.order_id, "completed")
-            _save(); return chat
+            return chat
         except Exception as exc:
             logger.exception("Generation failed for chat %s", cid)
-            chat["history"].pop(); _save(); raise HTTPException(502, "Не удалось создать текст. Попробуйте ещё раз") from exc
+            raise HTTPException(503, "Генерация временно недоступна. Оплаченный заказ сохранён. Повторите попытку без доплаты.") from exc
 
 
 @app.post("/api/chats/{cid}/write")
@@ -1293,10 +1405,17 @@ def write_work(cid: str, body: WriteRequest, request: Request, user=Depends(curr
             raise HTTPException(402, "Для этой работы нет оплаченного заказа")
         with _auth_connection() as connection:
             _order_available(connection, order_id)
-            order = connection.execute("SELECT status FROM orders WHERE id=? AND user_id=? AND chat_id=?", (order_id, user["id"], cid)).fetchone()
-        if not order or order["status"] not in ("paid", "generating"):
+            order = connection.execute("SELECT status,settings_json FROM orders WHERE id=? AND user_id=? AND chat_id=?", (order_id, user["id"], cid)).fetchone()
+        if order and lw.get("final") and all(
+            not section["words"] or _has_generated_text(lw.get("written", {}).get(str(index), [""])[0])
+            for index, section in enumerate(lw["plan"])
+        ):
+            _set_order_status(order_id, "completed")
+            return chat
+        if not order or order["status"] not in ("paid", "generating", "completed"):
             raise HTTPException(402, "Сначала оплатите заказ")
-        written = lw.setdefault("written", {}); cites = lw.setdefault("cites", {})
+        settings = Settings.model_validate_json(order["settings_json"])
+        written = {index: section for index, section in lw.get("written", {}).items() if _has_generated_text(section[0])}
         todo = [i for i, x in enumerate(lw["plan"]) if x["words"] > 0]
         target = todo if body.section_indices is None else sorted(set(body.section_indices))
         if any(index not in todo for index in target):
@@ -1308,7 +1427,7 @@ def write_work(cid: str, body: WriteRequest, request: Request, user=Depends(curr
                 previous = [i for i in todo if i < index and str(i) in written]
                 summaries = "\n".join(f"- {lw['plan'][i]['title']}: {written[str(i)][1]}" for i in previous) or "—"
                 tail = written[str(previous[-1])][0][-1200:] if previous else "—"
-                data = f"<data>\n{body.settings.user_data}\n</data>" if body.settings.user_data else "—"
+                data = f"<data>\n{settings.user_data}\n</data>" if settings.user_data else "—"
                 prompt = "\n\n".join([
                     f"Тема работы и задание: {lw['topic']}",
                     f"Общий план:\n{outline(lw['plan'])}",
@@ -1319,18 +1438,24 @@ def write_work(cid: str, body: WriteRequest, request: Request, user=Depends(curr
                     f"ЗАДАЧА: напиши раздел «{section['title']}», объём не менее {section['words']} слов. Что раскрыть: {section['brief']}",
                     RULES_TAIL,
                 ])
-                text, summary, new_cites = gen_section(body.settings, prompt, section["words"])
-                written[str(index)] = [text, summary]; cites.update(new_cites); _save()
+                text, summary, new_cites = gen_section(settings, prompt, section["words"])
+                written = {**written, str(index): [text, summary]}
+                chat = {**chat, "lw": {**lw, "written": written, "cites": {**lw.get("cites", {}), **new_cites}, "final": None}}
+                _store_chat(chat)
+                lw = chat["lw"]
             if any(str(index) not in written for index in todo):
                 return chat
+            chat = deepcopy(chat)
+            lw = chat["lw"]
             lw["final"] = assemble(chat)
             words = len(re.findall(r"\w+", lw["final"]))
             chat["history"].append({"role": "assistant", "content": lw["final"], "api": f"[Работа написана полностью (~{words} слов) и показана пользователю]"})
+            _store_chat(chat)
             _set_order_status(order_id, "completed")
-            _save(); return chat
+            return chat
         except Exception as exc:
             logger.exception("Long work generation failed for chat %s", cid)
-            _save(); raise HTTPException(502, "Ошибка на разделе; прогресс сохранён. Повторите попытку") from exc
+            raise HTTPException(503, "Не удалось продолжить работу. Готовые разделы сохранены. Повторите попытку без доплаты.") from exc
 
 
 @app.post("/api/chats/{cid}/revise")
@@ -1338,41 +1463,85 @@ def revise(cid: str, body: ReviseRequest, request: Request, user=Depends(current
     _rate_limit(request, "revise", user["id"], 10, 60 * 60)
     _validate_settings(body.settings)
     with LOCK:
-        chat = _chat(cid, user["id"]); lw = chat["lw"]; key = str(body.section_index)
-        if key not in lw.get("written", {}): raise HTTPException(409, "Раздел ещё не написан")
-        if order_id := lw.get("order_id"):
-            with _auth_connection() as connection:
-                _order_available(connection, order_id)
-        section = lw["plan"][body.section_index]
-        prompt = "\n\n".join([
-            f"Тема работы и задание: {lw['topic']}",
-            f"Общий план:\n{outline(lw['plan'])}",
-            f"Исходные данные пользователя:\n{body.settings.user_data or '—'}",
-            f"Текущий текст раздела «{section['title']}»:\n{lw['written'][key][0]}",
-            f"Правка пользователя: {body.instruction}\n\nВерни полный обновлённый текст раздела.",
-            RULES_TAIL,
-        ])
+        chat = deepcopy(_chat(cid, user["id"]))
+        lw = chat["lw"]
+        if not chat["free_edits_remaining"]:
+            raise HTTPException(409, "Все три бесплатные правки в этом чате использованы")
+        if not body.instruction.strip():
+            raise HTTPException(422, "Опишите правку")
+        if not any(m["role"] == "assistant" and _has_generated_text(m["content"]) for m in chat["history"]):
+            raise HTTPException(409, "Сначала создайте работу")
+        order_id = lw.get("order_id") or next(
+            (m["order_id"] for m in reversed(chat["history"]) if m.get("order_id")), None)
+        with _auth_connection() as connection:
+            if not order_id:
+                legacy = connection.execute(
+                    "SELECT id FROM orders WHERE user_id=? AND chat_id=? AND status='completed' ORDER BY paid_at DESC LIMIT 1",
+                    (user["id"], cid),
+                ).fetchone()
+                order_id = legacy["id"] if legacy else None
+            order = connection.execute(
+                "SELECT settings_json FROM orders WHERE id=? AND user_id=? AND chat_id=? AND status IN ('generating','paid','completed')",
+                (order_id, user["id"], cid),
+            ).fetchone()
+            if not order:
+                raise HTTPException(409, "Для правки нужна оплаченная работа")
+            _order_available(connection, order_id)
+            settings = Settings.model_validate_json(order["settings_json"])
+        key = str(body.section_index)
+        if body.section_index is not None and key not in lw.get("written", {}):
+            raise HTTPException(409, "Раздел ещё не написан")
+        if settings.work_type in LONG_WORKS and body.section_index is None and (not lw.get("plan") or lw.get("written")):
+            raise HTTPException(409, "Выберите написанный раздел для правки")
         try:
-            text, summary, cites = gen_section(body.settings, prompt, section["words"])
-            lw["written"][key] = [text, summary]; lw["cites"].update(cites); lw["final"] = assemble(chat)
-            for message in reversed(chat["history"]):
-                if message["role"] == "assistant" and message["api"].startswith("[Работа написана"):
-                    message["content"] = lw["final"]; break
-            _save(); return chat
+            if body.section_index is not None:
+                section = lw["plan"][body.section_index]
+                prompt = "\n\n".join([lw["topic"], outline(lw["plan"]), settings.user_data,
+                                      f"Текст раздела «{section['title']}»:\n{lw['written'][key][0]}",
+                                      f"Внеси правку и верни полный текст раздела: {body.instruction}", RULES_TAIL])
+                text, summary, cites = gen_section(settings, prompt, section["words"])
+                lw["written"][key] = [text, summary]
+                lw["cites"].update(cites)
+                answer = text
+                if lw.get("final"):
+                    answer = lw["final"] = assemble(chat)
+            elif settings.work_type in LONG_WORKS:
+                lw["plan"] = make_plan(chat, settings, body.instruction)
+                answer = "**План работы**\n\n" + plan_markdown(lw["plan"])
+            else:
+                messages = [{"role": m["role"], "content": m["api"]} for m in chat["history"]]
+                messages.append({"role": "user", "content": f"Внеси правку и верни полный обновлённый текст работы: {body.instruction}"})
+                answer, _ = run_model(settings, build_system(settings), messages)
+            chat["history"].extend([{"role": "user", "content": body.instruction, "api": body.instruction},
+                                    {"role": "assistant", "content": answer, "api": answer}])
+            chat["free_edits_remaining"] -= 1
+            _store_chat(chat)
+            return chat
         except Exception as exc:
             logger.exception("Revision failed for chat %s", cid)
-            raise HTTPException(502, "Не удалось переписать раздел. Повторите попытку") from exc
+            raise HTTPException(502, "Не удалось внести правку. Бесплатная попытка сохранена.") from exc
 
 
 @app.delete("/api/chats/{cid}/work")
 def reset_work(cid: str, user=Depends(current_user)):
-    with LOCK: chat = _chat(cid, user["id"]); chat["lw"] = {}; _save(); return chat
+    with LOCK:
+        chat = _chat(cid, user["id"])
+        order_id = chat["lw"].get("order_id")
+        if order_id and not chat["lw"].get("final"):
+            # Keep the paid order available to regenerate its plan after a reset.
+            _set_order_status(order_id, "paid")
+            for message in chat["history"]:
+                if message.get("order_id") == order_id:
+                    message.pop("order_id")
+        chat["lw"] = {}
+        _save()
+        return get_chat(cid, user)
 
 
 @app.get("/api/chats/{cid}/download/{kind}")
 def download(cid: str, kind: Literal["md", "docx"], user=Depends(current_user)):
     with LOCK:
-        chat = _chat(cid, user["id"]); text = chat["lw"].get("final") or next((m["content"] for m in reversed(chat["history"]) if m["role"] == "assistant"), "")
+        chat = _chat(cid, user["id"]); text = chat["lw"].get("final") or next((m["content"] for m in reversed(chat["history"]) if m["role"] == "assistant" and _has_generated_text(m["content"])), "")
     if not text: raise HTTPException(404, "Нет готового текста")
     if kind == "md": return Response(text, media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="result.md"'})
     return Response(md_to_docx(text), media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document", headers={"Content-Disposition": 'attachment; filename="work.docx"'})

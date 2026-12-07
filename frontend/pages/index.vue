@@ -43,7 +43,15 @@ const settings = reactive<Settings>({ ...initialSettings })
 const isLong = computed(() => ['Курсовая работа', 'Дипломная работа'].includes(settings.work_type))
 const writtenCount = computed(() => Object.keys(current.value?.lw?.written || {}).length)
 const writable = computed(() => current.value?.lw?.plan?.filter(x => x.words > 0).length || 0)
-const lastAssistant = computed(() => [...(current.value?.history || [])].reverse().find(x => x.role === 'assistant'))
+const visibleHistory = computed(() => (current.value?.history ?? []).filter(message => message.role !== 'assistant' || /[\p{L}\p{N}]/u.test(message.content)))
+const lastAssistant = computed(() => [...visibleHistory.value].reverse().find(x => x.role === 'assistant'))
+const editMode = computed(() => !!lastAssistant.value && current.value?.work_type === settings.work_type
+  && (!!current.value?.lw.plan || !isLong.value) && (current.value?.free_edits_remaining ?? 0) > 0)
+const editSection = computed(() => {
+  const written = current.value?.lw.written ?? {}
+  return [current.value?.lw.final ? revision.value.index : sectionIndex.value, ...Object.keys(written).map(Number)]
+    .find(index => index !== undefined && written[index])
+})
 const creditToApply = computed(() => checkout.value?.appliedCredit ?? (applyCredit.value ? Math.min(user.value?.balance_rub ?? 0, checkout.value?.order.amount_rub ?? 0) : 0))
 const remainingPrice = computed(() => (checkout.value?.order.amount_rub ?? 0) - creditToApply.value)
 const referralLink = computed(() => {
@@ -135,6 +143,11 @@ function dismissCheckout() {
 function messageHtml(text: string) { return md.render(text) }
 function explainError(e: any) { error.value = e?.data?.detail || e?.message || 'Не удалось выполнить действие' }
 async function refreshList() { chats.value = await writer.chats() }
+async function refreshBalance() {
+  const accountId = user.value?.id
+  const account = await writer.me().catch(() => null)
+  if (account && user.value?.id === accountId) user.value = account
+}
 async function openChat(id: string) {
   if (busy.value) return
   busy.value = 'Открываю чат'
@@ -178,7 +191,7 @@ function setLiveStyle(event: Event) {
   }
 }
 async function send() {
-  if (busy.value || !prompt.value.trim()) return
+  if (busy.value || !prompt.value.trim() || current.value?.pending_order_id) return
   if (!user.value) return openAuth()
   busy.value = 'Рассчитываю стоимость'
   error.value = ''
@@ -190,6 +203,12 @@ async function send() {
       const chat = await writer.create(settings.work_type)
       current.value = chat
       chats.value.unshift({ id: chat.id, title: chat.title, work_type: chat.work_type })
+    }
+    if (editMode.value) {
+      busy.value = 'Вношу правку'
+      current.value = await writer.revise(current.value.id, editSection.value, topic, snapshot)
+      prompt.value = ''
+      return
     }
     const order = await writer.quote(current.value.id, topic, snapshot)
     applyCredit.value = true
@@ -207,6 +226,7 @@ async function payAndGenerate() {
       const credit = creditToApply.value
       const result = await writer.pay(purchase.order.id, credit, meta.value?.offer_version ?? undefined)
       purchase.order = result
+      if (current.value) current.value.pending_order_id = result.status === 'expired' ? null : result.id
       purchase.appliedCredit = result.credit_rub ?? credit
       if (result.confirmation_url && !['paid', 'generating', 'completed'].includes(result.status)) {
         window.location.assign(result.confirmation_url)
@@ -216,7 +236,7 @@ async function payAndGenerate() {
         error.value = result.payment_status === 'canceled' ? 'Платёж отменён. Создайте новый заказ.' : 'Платёж ожидает подтверждения.'
         return
       }
-      user.value = await writer.me()
+      void refreshBalance()
     }
     if (purchase.order.status === 'completed') {
       current.value = await writer.chat(purchase.order.chat_id)
@@ -244,7 +264,7 @@ async function writeWork(indices?: number[]) {
     try { current.value = await writer.chat(chatId) } catch { /* Keep the generation error visible. */ }
   } finally { busy.value = '' }
 }
-async function revise() { if (busy.value || !current.value || !revision.value.instruction.trim()) return; busy.value = 'Переписываю раздел'; error.value = ''; try { current.value = await writer.revise(current.value.id, revision.value.index, revision.value.instruction, settings); revision.value.instruction = '' } catch (e) { explainError(e) } finally { busy.value = '' } }
+async function revise() { if (busy.value || !current.value || !revision.value.instruction.trim()) return; busy.value = 'Переписываю раздел'; error.value = ''; try { current.value = await writer.revise(current.value.id, editSection.value, revision.value.instruction, settings); revision.value.instruction = '' } catch (e) { explainError(e) } finally { busy.value = '' } }
 async function resetWork() {
   if (busy.value || !current.value || !confirm('Сбросить план и написанные разделы?')) return
   busy.value = 'Сбрасываю план'
@@ -303,21 +323,25 @@ async function deleteAccount() {
   try { await writer.deleteAccount(); await logout() } catch (e) { explainError(e) }
 }
 
-async function restorePayment() {
-  const orderId = checkout.value?.order.id || (typeof route.query.order === 'string' ? route.query.order : '')
+async function restorePayment(chatOrder?: string) {
+  const orderId = chatOrder || checkout.value?.order.id || (typeof route.query.order === 'string' ? route.query.order : '')
   if (!user.value || !orderId || busy.value) return
   busy.value = 'Проверяю оплату'
   error.value = ''
   try {
-    const order = await writer.order(orderId)
+    let order = await writer.order(orderId)
+    current.value = await writer.chat(order.chat_id)
+    if (order.status === 'completed' && current.value.pending_order_id === orderId) {
+      order = await writer.order(orderId)
+    }
     if (!order.settings || !order.prompt) throw new Error('Данные заказа недоступны')
     checkout.value = { order, settings: order.settings, prompt: order.prompt, appliedCredit: order.credit_rub }
     offerAccepted.value = true
-    current.value = await writer.chat(order.chat_id)
-    settings.work_type = order.work_type
+    Object.assign(settings, order.settings)
     mobilePanel.value = 'editor'
-    user.value = await writer.me()
-  } catch (e) { explainError(e) } finally { busy.value = '' }
+    void refreshBalance()
+  } catch (e) { explainError(e); return } finally { busy.value = '' }
+  if (checkoutPaid.value) await payAndGenerate()
 }
 
 onMounted(async () => {
@@ -461,7 +485,7 @@ onBeforeUnmount(() => {
 
         <section v-else ref="manuscript" class="manuscript" aria-label="Переписка и готовый текст" tabindex="0">
           <div class="content-column">
-            <article v-for="(message, index) in current?.history" :key="index" class="message" :class="message.role">
+            <article v-for="(message, index) in visibleHistory" :key="index" class="message" :class="message.role">
               <div class="message-label"><Icon :name="message.role === 'user' ? 'lucide:user-round' : 'lucide:file-pen-line'" /> {{ message.role === 'user' ? 'Вы' : 'Авторская' }}</div>
               <div class="markdown" v-html="messageHtml(message.content)" />
             </article>
@@ -478,11 +502,13 @@ onBeforeUnmount(() => {
             <button type="button" class="icon-button" aria-label="Скрыть сообщение об ошибке" @click="error = ''"><Icon name="lucide:x" /></button>
           </div>
           <form class="composer content-column" :aria-busy="quoting" @submit.prevent="send">
-            <textarea ref="composerInput" v-model="prompt" aria-label="Задание" rows="2" :placeholder="isLong ? 'Тема, задание или правки к плану…' : 'Опишите тему, задачу или правки…'" @keydown.meta.enter.prevent="send" @keydown.ctrl.enter.prevent="send" />
+            <button v-if="current?.pending_order_id" class="text-action" type="button" :disabled="!!busy" @click="restorePayment(current.pending_order_id)">Продолжить заказ</button>
+            <small v-if="lastAssistant">Бесплатных правок в чате: {{ current?.free_edits_remaining }}<template v-if="editMode && editSection !== undefined"> · {{ current?.lw.plan?.[editSection]?.title }}</template></small>
+            <textarea ref="composerInput" v-model="prompt" aria-label="Задание" rows="2" :maxlength="editMode ? 10000 : 20000" :placeholder="editMode ? 'Что изменить в тексте или плане?' : isLong ? 'Тема, задание или правки к плану…' : 'Опишите тему, задачу или правки…'" @keydown.meta.enter.prevent="send" @keydown.ctrl.enter.prevent="send" />
             <div class="composer-foot">
               <span class="shortcut" aria-label="Сочетание клавиш Control или Command и Enter"><kbd>Ctrl / ⌘</kbd><span>+</span><kbd>Enter</kbd></span>
-              <button class="composer-submit" type="submit" :disabled="!!busy || !prompt.trim()">
-                {{ quoting ? 'Рассчитываем…' : 'Рассчитать стоимость' }}
+              <button class="composer-submit" type="submit" :disabled="!!busy || !prompt.trim() || !!current?.pending_order_id">
+                {{ editMode ? 'Внести правку' : quoting ? 'Рассчитываем…' : 'Рассчитать стоимость' }}
                 <Icon :name="quoting ? 'lucide:loader-circle' : 'lucide:arrow-up-right'" :class="{ spin: quoting }" />
               </button>
             </div>
@@ -575,7 +601,7 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <label>Что изменить<textarea v-model="revision.instruction" rows="3" /></label>
-                <button class="primary-action" :disabled="!!busy" @click="revise">Переписать раздел</button>
+                <button class="primary-action" :disabled="!!busy || !current.free_edits_remaining || !revision.instruction.trim()" @click="revise">Переписать раздел</button>
               </template>
               <button class="text-action danger" :disabled="!!busy" @click="resetWork">Сбросить план</button>
             </div>
@@ -624,14 +650,14 @@ onBeforeUnmount(() => {
     <dialog ref="checkoutDialog" class="checkout-sheet app-dialog" aria-labelledby="checkout-title" @cancel.prevent="dismissCheckout" @click.self="dismissCheckout">
       <div v-if="checkout" class="checkout-content">
         <button type="button" class="dialog-close icon-button" aria-label="Закрыть" :disabled="!!busy" @click="dismissCheckout"><Icon name="lucide:x" /></button>
-        <h2 id="checkout-title">Заказ готов к оплате</h2>
+        <h2 id="checkout-title">{{ checkoutPaid ? 'Заказ оплачен' : 'Заказ готов к оплате' }}</h2>
         <p class="checkout-topic">{{ checkout.prompt }}</p>
         <dl class="checkout-lines">
           <div v-for="line in checkout.order.breakdown" :key="line.label"><dt><strong>{{ line.label }}</strong><small v-if="line.detail">{{ line.detail }}</small></dt><dd>{{ line.amount_rub }} ₽</dd></div>
         </dl>
         <label v-if="user?.balance_rub && !checkoutPaid" class="legal-consent"><input v-model="applyCredit" type="checkbox" :disabled="!!busy"><span>Использовать баланс (доступно {{ user.balance_rub }} ₽)</span></label>
         <div v-if="creditToApply" class="checkout-total"><span>С баланса</span><strong>{{ creditToApply }} ₽</strong></div>
-        <div class="checkout-total"><span>К оплате</span><strong>{{ remainingPrice }} ₽</strong></div>
+        <div v-if="!checkoutPaid" class="checkout-total"><span>К оплате</span><strong>{{ remainingPrice }} ₽</strong></div>
         <div class="checkout-includes"><strong>Что входит в стоимость</strong><ul><li v-for="item in checkout.order.includes" :key="item"><Icon name="lucide:check" />{{ item }}</li></ul></div>
         <label v-if="meta?.offer_version && !checkoutPaid" class="legal-consent"><input v-model="offerAccepted" type="checkbox" :disabled="!!busy"><span>Принимаю <NuxtLink to="/offer" target="_blank">условия публичной оферты</NuxtLink></span></label>
         <div v-if="error" class="auth-error" role="alert">{{ error }}</div>
@@ -640,7 +666,7 @@ onBeforeUnmount(() => {
           {{ busy || (checkoutPaid ? 'Продолжить работу' : checkout.order.status === 'payment_pending' ? 'Перейти к оплате' : remainingPrice ? `Оплатить ${remainingPrice} ₽` : 'Оплатить с баланса') }}
         </button>
         <p v-if="checkout.order.payment_mode === 'mock'" class="checkout-note"><Icon name="lucide:flask-conical" /> Тестовый режим — деньги не списываются</p>
-        <button v-if="checkout.order.status === 'payment_pending'" class="text-action" :disabled="!!busy" @click="restorePayment">Проверить оплату</button>
+        <button v-if="checkout.order.status === 'payment_pending'" class="text-action" :disabled="!!busy" @click="restorePayment()">Проверить оплату</button>
         <p v-if="checkout.order.payment_mode === 'external' && remainingPrice > 0" class="checkout-note">Оплата картой пока недоступна.</p>
       </div>
     </dialog>

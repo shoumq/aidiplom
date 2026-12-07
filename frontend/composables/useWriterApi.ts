@@ -19,7 +19,7 @@ export const useWriterApi = () => {
     pay: (orderId: string, credit_rub: number, offer_version?: string) => api<Order>(`/orders/${orderId}/pay`, { method: 'POST', body: { credit_rub, offer_version } }),
     send: (id: string, prompt: string, settings: Settings, order_id: string) => api<Chat>(`/chats/${id}/messages`, { method: 'POST', body: { prompt, settings, order_id } }),
     write: (id: string, settings: Settings, section_indices?: number[]) => api<Chat>(`/chats/${id}/write`, { method: 'POST', body: { settings, section_indices } }),
-    revise: (id: string, section_index: number, instruction: string, settings: Settings) => api<Chat>(`/chats/${id}/revise`, { method: 'POST', body: { section_index, instruction, settings } }),
+    revise: (id: string, section_index: number | undefined, instruction: string, settings: Settings) => api<Chat>(`/chats/${id}/revise`, { method: 'POST', body: { section_index, instruction, settings } }),
     reset: (id: string) => api<Chat>(`/chats/${id}/work`, { method: 'DELETE' }),
     download: (id: string, kind: 'md' | 'docx') => `${config.public.apiBase}/chats/${id}/download/${kind}`
   }
