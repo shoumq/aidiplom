@@ -81,11 +81,40 @@ services:
       - ALL
     pids_limit: 100
     mem_limit: 512m
-    ports:
-      - "80:3000"
     depends_on:
       backend:
         condition: service_healthy
 
+  nginx:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./certbot/www:/var/www/certbot:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+    depends_on:
+      - frontend
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - lyaskovsky
+
+  certbot:
+    image: certbot/certbot:latest
+    profiles: ["tools"]
+    volumes:
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
+
 volumes:
   writer-data:
+
+networks:
+  lyaskovsky:
+    external: true
+    name: lyaskovsky_default

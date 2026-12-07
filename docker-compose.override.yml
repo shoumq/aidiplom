@@ -1,0 +1,6 @@
+services:
+  backend:
+    ports: !reset []
+  frontend:
+    ports: !override
+      - "8089:3000"

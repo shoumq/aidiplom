@@ -14,3 +14,5 @@ frontend/.nuxt/
 frontend/.output/
 backend/auth.db
 backend/chats.json
+certbot/
+nginx/conf.d/https.conf
