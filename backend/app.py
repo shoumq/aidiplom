@@ -1,5 +1,5 @@
 from copy import deepcopy
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from backend import yookassa
 import asyncio
 import json
@@ -262,6 +262,56 @@ def _init_auth():
                 AND NOT EXISTS (SELECT 1 FROM yookassa_payments WHERE order_id=orders.id)
                 ON CONFLICT(id) DO NOTHING;
         """)
+        connection.execute("BEGIN IMMEDIATE")
+        if not any(column["name"] == "ai_estimate_kopecks" for column in connection.execute("PRAGMA table_info(orders)")):
+            connection.execute(
+                "ALTER TABLE orders ADD COLUMN ai_estimate_kopecks INTEGER CHECK (ai_estimate_kopecks >= 0)"
+            )
+        connection.commit()
+        connection.executescript("""
+            CREATE TABLE IF NOT EXISTS yookassa_cash_receipts (
+                order_id TEXT PRIMARY KEY REFERENCES yookassa_payments(order_id) ON DELETE CASCADE,
+                amount_kopecks INTEGER NOT NULL CHECK (amount_kopecks > 0)
+            );
+            CREATE TABLE IF NOT EXISTS yookassa_refunds (
+                id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL REFERENCES yookassa_cash_receipts(order_id) ON DELETE CASCADE,
+                amount_kopecks INTEGER NOT NULL CHECK (amount_kopecks > 0)
+            );
+            CREATE INDEX IF NOT EXISTS yookassa_refunds_order_id ON yookassa_refunds(order_id);
+            CREATE TABLE IF NOT EXISTS aitunnel_requests (
+                id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                next_check_at INTEGER,
+                cost_kopecks INTEGER CHECK (cost_kopecks >= 0)
+            );
+            CREATE INDEX IF NOT EXISTS aitunnel_requests_order_id ON aitunnel_requests(order_id);
+            CREATE INDEX IF NOT EXISTS aitunnel_requests_pending ON aitunnel_requests(next_check_at)
+                WHERE next_check_at IS NOT NULL;
+            CREATE VIEW IF NOT EXISTS order_ai_finances AS
+                WITH receipts AS (
+                    SELECT c.order_id, c.amount_kopecks AS cash_received_kopecks,
+                           COALESCE(SUM(r.amount_kopecks), 0) AS cash_refunded_kopecks
+                    FROM yookassa_cash_receipts c LEFT JOIN yookassa_refunds r USING (order_id)
+                    GROUP BY c.order_id
+                ), actual AS (
+                    SELECT order_id, SUM(cost_kopecks) AS ai_actual_kopecks,
+                           COUNT(*) - COUNT(cost_kopecks) AS ai_unconfirmed_requests
+                    FROM aitunnel_requests GROUP BY order_id
+                ), amounts AS (
+                    SELECT o.id AS order_id, o.ai_estimate_kopecks, a.ai_actual_kopecks,
+                           COALESCE(a.ai_unconfirmed_requests, 0) AS ai_unconfirmed_requests,
+                           COALESCE(r.cash_received_kopecks, 0) AS cash_received_kopecks,
+                           COALESCE(r.cash_refunded_kopecks, 0) AS cash_refunded_kopecks,
+                           COALESCE(r.cash_received_kopecks - r.cash_refunded_kopecks, 0) AS cash_net_kopecks
+                    FROM orders o LEFT JOIN receipts r ON r.order_id=o.id LEFT JOIN actual a ON a.order_id=o.id
+                ), reserved AS (
+                    SELECT *, MIN(COALESCE(ai_estimate_kopecks, 0), cash_net_kopecks) AS ai_reserve_kopecks
+                    FROM amounts
+                )
+                SELECT *, cash_net_kopecks - ai_reserve_kopecks AS project_revenue_kopecks FROM reserved;
+        """)
 
 
 def _legal_document(kind: Literal["privacy", "offer"]):
@@ -397,8 +447,10 @@ def _model_catalog():
             source = live.get(model_id)
             if not source:
                 continue
-            item["prompt_cost"] = float(source.get("prompt_cost", item["prompt_cost"]))
-            item["completion_cost"] = float(source.get("completion_cost", item["completion_cost"]))
+            for field in ("prompt_cost", "completion_cost"):
+                price = float(source.get(field, item[field]))
+                if math.isfinite(price) and price >= 0:
+                    item[field] = price
             item["description"] = source.get("description", "")
             item["provider"] = source.get("provider", "")
         MODEL_CACHE.update({"loaded_at": now, "items": items})
@@ -417,10 +469,12 @@ def _model_fee(settings: Settings, words: int):
     input_tokens = max(2500, math.ceil(words * (0.75 if settings.work_type in LONG_WORKS else 0.4)))
     if settings.use_search:
         input_tokens += 1500
-    raw_cost = input_tokens * model["prompt_cost"] / 1_000_000 + output_tokens * model["completion_cost"] / 1_000_000
+    raw_cost = (input_tokens * Decimal(str(model["prompt_cost"]))
+                + output_tokens * Decimal(str(model["completion_cost"]))) / 1_000_000
     # Covers retries, plan generation and price fluctuation while the quote is locked.
-    fee = max(1, math.ceil(raw_cost * 2.5))
-    return fee, model
+    fee = max(1, math.ceil(raw_cost * Decimal("2.5")))
+    estimate_kopecks = int((raw_cost * 100).to_integral_value(rounding=ROUND_CEILING))
+    return fee, model, estimate_kopecks
 
 
 def _settings_json(settings: Settings):
@@ -435,12 +489,13 @@ def _quote(settings: Settings):
     base = rule["base"]
     volume = pages * rule["page"]
     search = max(49, pages * 10) if settings.use_search else 0
-    model_fee, model = _model_fee(settings, words)
+    model_fee, model, estimate_kopecks = _model_fee(settings, words)
     amount = max(49, base + volume + search + model_fee)
     return {
         "words": words,
         "pages": pages,
         "amount_rub": amount,
+        "ai_estimate_kopecks": estimate_kopecks,
         "breakdown": [
             {"label": "Подготовка работы", "detail": f"Требования, логика и структура — {settings.work_type.lower()}", "amount_rub": base},
             {"label": "Написание основного текста", "detail": f"{pages} стр. × {rule['page']} ₽", "amount_rub": volume},
@@ -579,13 +634,15 @@ async def _scheduled_purge():
 
 @asynccontextmanager
 async def lifespan(app):
-    cleanup = asyncio.create_task(_scheduled_purge())
+    tasks = [asyncio.create_task(_scheduled_purge()), asyncio.create_task(_scheduled_aitunnel_cost_checks())]
     try:
         yield
     finally:
-        cleanup.cancel()
-        with suppress(asyncio.CancelledError):
-            await cleanup
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 def _safe_public_url(raw_url: str):
@@ -683,34 +740,128 @@ def _has_generated_text(text):
     return bool(text and any(character.isalnum() for character in text))
 
 
-def run_model(settings: Settings, system: str, messages: list[dict], use_search=None):
+def _aitunnel_cost_kopecks(value):
+    try:
+        amount = Decimal(str(value))
+        if amount.is_finite() and 0 <= amount <= Decimal("1000000000"):
+            return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
+    except InvalidOperation:
+        pass
+    return None
+
+
+def _record_aitunnel_cost(order_id, raw, response):
+    usage = getattr(response, "usage", None)
+    cost = _aitunnel_cost_kopecks(getattr(usage, "cost_rub", None))
+    if cost is None:
+        cost = _aitunnel_cost_kopecks(getattr(usage, "cost", None))
+    request_id = raw.headers.get("X-Request-Id") or getattr(response, "id", None)
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id):
+        if cost is None:
+            return
+        request_id = f"local:{uuid.uuid4().hex}"
+    now = int(time.time())
+    try:
+        with _auth_connection() as connection:
+            connection.execute(
+                """INSERT INTO aitunnel_requests(id,order_id,created_at,next_check_at,cost_kopecks)
+                   VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE
+                   SET cost_kopecks=excluded.cost_kopecks, next_check_at=NULL
+                   WHERE aitunnel_requests.order_id=excluded.order_id
+                     AND aitunnel_requests.cost_kopecks IS NULL AND excluded.cost_kopecks IS NOT NULL""",
+                (request_id, order_id, now, now + 60 if cost is None else None, cost),
+            )
+    except sqlite3.Error:
+        logger.exception("Could not save an AITunnel request cost")
+
+
+def _reconcile_aitunnel_costs():
+    key = os.getenv("AITUNNEL_API_KEY")
+    if not key:
+        return
+    now = int(time.time())
+    with _auth_connection() as connection:
+        pending = connection.execute(
+            """SELECT id, created_at FROM aitunnel_requests WHERE next_check_at <= ?
+               ORDER BY next_check_at LIMIT 20""",
+            (now,),
+        ).fetchall()
+    for row in pending:
+        request_id = row["id"]
+        cost = None
+        retry_at = None
+        if now - row["created_at"] < 86400:
+            retry_at = now + 300
+            try:
+                response = requests.get(f"{BASE_URL}/aitunnel/requests/{request_id}",
+                                        headers={"Authorization": f"Bearer {key}"},
+                                        timeout=(3, 5), allow_redirects=False)
+                if response.status_code == 200:
+                    data = response.json()
+                    if data.get("id") == request_id:
+                        totals = data.get("tools") or data
+                        cost = _aitunnel_cost_kopecks(totals.get("cost_rub"))
+            except (requests.RequestException, ValueError, AttributeError):
+                logger.warning("Could not read the AITunnel request cost")
+        with _auth_connection() as connection:
+            connection.execute(
+                """UPDATE aitunnel_requests SET cost_kopecks=?, next_check_at=?
+                   WHERE id=? AND cost_kopecks IS NULL""",
+                (cost, retry_at if cost is None else None, request_id),
+            )
+
+
+async def _scheduled_aitunnel_cost_checks():
+    while True:
+        try:
+            await asyncio.to_thread(_reconcile_aitunnel_costs)
+        except sqlite3.Error:
+            logger.exception("Could not reconcile AITunnel request costs")
+        await asyncio.sleep(60)
+
+
+def run_model(settings: Settings, system: str, messages: list[dict], use_search=None, *, order_id):
     kwargs: dict[str, Any] = {"model": settings.model, "max_tokens": 8000, "messages": [{"role": "system", "content": system}, *messages]}
     if settings.use_search if use_search is None else use_search:
         kwargs["tools"] = [{"type": "aitunnel:web_search", "parameters": {"max_results": 5, "max_uses": 5}}]
     client = _client(settings)
+    parts = []
+    cites = {}
     while True:
         try:
-            response = client.chat.completions.create(**kwargs)
+            raw = client.chat.completions.with_raw_response.create(**kwargs)
+            response = raw.parse()
         except (BadRequestError, PermissionDeniedError):
             if "tools" not in kwargs:
                 raise
         else:
+            _record_aitunnel_cost(order_id, raw, response)
             choice = response.choices[0] if response.choices else None
-            if choice and choice.finish_reason in ("length", "content_filter"):
+            if choice and choice.finish_reason == "content_filter":
                 raise ValueError(f"Модель прервала ответ: {choice.finish_reason}")
             if choice and _has_generated_text(choice.message.content) and choice.finish_reason != "tool_calls":
-                break
+                message = choice.message
+                for annotation in getattr(message, "annotations", None) or []:
+                    citation = getattr(annotation, "url_citation", None)
+                    if citation and citation.url:
+                        cites[citation.url] = citation.title or citation.url
+                parts.append(message.content)
+                if choice.finish_reason != "length":
+                    return "".join(parts).strip(), cites
+                if len(parts) >= 3:
+                    raise ValueError("Модель исчерпала лимит продолжений")
+                kwargs.pop("tools", None)
+                kwargs["messages"] = [
+                    {"role": "system", "content": system}, *messages,
+                    {"role": "assistant", "content": "".join(parts)},
+                    {"role": "user", "content": "Продолжи с места обрыва, начиная со следующего символа. "
+                     "Не повторяй написанное и не добавляй пояснений о продолжении. Заверши исходное задание."},
+                ]
+                continue
             if "tools" not in kwargs:
                 raise ValueError("Модель не вернула текст")
         # A provider may return only a tool call or an empty response after search.
         kwargs.pop("tools")
-    message = choice.message
-    cites = {}
-    for annotation in getattr(message, "annotations", None) or []:
-        citation = getattr(annotation, "url_citation", None)
-        if citation and citation.url:
-            cites[citation.url] = citation.title or citation.url
-    return (message.content or "").strip(), cites
 
 
 def build_system(s: Settings, words=None, section=False):
@@ -770,7 +921,7 @@ def clean_plan(raw):
     return result
 
 
-def make_plan(chat, s: Settings, request: str):
+def make_plan(chat, s: Settings, request: str, order_id):
     spec = LONG_WORKS[s.work_type]
     system = (
         f"Ты — научный руководитель. Составляешь план: {s.work_type}. Язык: {s.language}. "
@@ -798,7 +949,7 @@ def make_plan(chat, s: Settings, request: str):
         parts.append(f"Материалы пользователя:\n{sources_block(chat, 1500)}")
         parts.append(f"Исходные данные пользователя:\n{s.user_data or '—'}")
         prompt = "\n\n".join(parts)
-    text, _ = run_model(s, system, [{"role": "user", "content": prompt}], False)
+    text, _ = run_model(s, system, [{"role": "user", "content": prompt}], False, order_id=order_id)
     match = re.search(r"\[.*\]", text, re.S)
     if not match:
         raise ValueError("Модель не вернула JSON-план")
@@ -813,8 +964,8 @@ def outline(plan):
     return "\n".join(("  " if x["level"] == 2 else "") + x["title"] for x in plan)
 
 
-def gen_section(s, prompt, words):
-    text, cites = run_model(s, build_system(s, words, True), [{"role": "user", "content": prompt}])
+def gen_section(s, prompt, words, order_id):
+    text, cites = run_model(s, build_system(s, words, True), [{"role": "user", "content": prompt}], order_id=order_id)
     body, _, summary = text.partition(SUMMARY_MARK)
     body = re.sub(r"^\s*#+ .*\n+", "", body.strip()).strip()
     if not _has_generated_text(body):
@@ -1063,12 +1214,13 @@ def create_quote(body: QuoteRequest, request: Request, user=Depends(current_user
         connection.execute(
             """INSERT INTO orders(
                 id,user_id,chat_id,work_type,prompt,settings_json,words,pages,
-                amount_rub,status,created_at,expires_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                amount_rub,status,created_at,expires_at,ai_estimate_kopecks
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 order_id, user["id"], body.chat_id, body.settings.work_type,
                 prompt, _settings_json(body.settings), quote["words"], quote["pages"],
                 quote["amount_rub"], "awaiting_payment", now, now + 30 * 60,
+                quote["ai_estimate_kopecks"],
             ),
         )
         row = connection.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
@@ -1083,8 +1235,19 @@ def _yookassa_result(connection, row, payment):
     return result
 
 
-def _sync_yookassa(connection, row, payment):
-    if payment["status"] in ("succeeded", "canceled"):
+def _yookassa_amount_kopecks(amount):
+    try:
+        value = Decimal(amount["value"]) * 100
+        if (amount["currency"] == "RUB" and value.is_finite()
+                and 0 < value <= 2**63 - 1 and value == value.to_integral_value()):
+            return int(value)
+    except (KeyError, TypeError, InvalidOperation):
+        pass
+    raise HTTPException(502, "Некорректная сумма операции ЮKassa")
+
+
+def _sync_yookassa(connection, row, payment, *, refresh_succeeded=False):
+    if payment["status"] == "canceled" or (payment["status"] == "succeeded" and not refresh_succeeded):
         return _yookassa_result(connection, row, payment)
     if payment["payment_id"]:
         remote = yookassa.request("GET", f"payments/{payment['payment_id']}")
@@ -1095,11 +1258,8 @@ def _sync_yookassa(connection, row, payment):
             raise HTTPException(409, "Платёж требует проверки оператором")
         remote = yookassa.request("POST", "payments", json.loads(payment["request_json"]), row["id"])
     expected = json.loads(payment["request_json"])["amount"]
-    try:
-        valid_amount = Decimal(remote["amount"]["value"]) == Decimal(expected["value"])
-    except (KeyError, TypeError, InvalidOperation):
-        valid_amount = False
-    if (not valid_amount or remote.get("amount", {}).get("currency") != "RUB"
+    amount = _yookassa_amount_kopecks(remote.get("amount"))
+    if (amount != _yookassa_amount_kopecks(expected)
             or remote.get("metadata", {}).get("order_id") != row["id"]
             or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", remote.get("id", ""))
             or (payment["payment_id"] and remote["id"] != payment["payment_id"])):
@@ -1107,7 +1267,9 @@ def _sync_yookassa(connection, row, payment):
     status = remote.get("status")
     if status not in ("pending", "waiting_for_capture", "succeeded", "canceled"):
         raise HTTPException(502, "Неизвестный статус платежа")
-    if status == "succeeded" and remote.get("paid") is not True:
+    if payment["status"] == "succeeded" and status != "succeeded":
+        raise HTTPException(502, "Не удалось подтвердить успешный платёж")
+    if status == "succeeded" and (remote.get("paid") is not True or not isinstance(remote.get("test"), bool)):
         raise HTTPException(502, "Оплата ещё не подтверждена")
     url = yookassa.confirmation_url(remote)
     connection.execute(
@@ -1117,8 +1279,13 @@ def _sync_yookassa(connection, row, payment):
     now = int(time.time())
     if status == "succeeded":
         connection.execute("UPDATE orders SET status='paid',paid_at=? WHERE id=? AND status='payment_pending'", (now, row["id"]))
-        # Test-shop payments must never fund the production referral balance.
-        if not remote.get("test", False):
+        # Test-shop payments must never fund the cash reserve or referral balance.
+        if remote["test"] is False:
+            connection.execute(
+                "INSERT INTO yookassa_cash_receipts VALUES (?,?) ON CONFLICT(order_id) DO NOTHING",
+                (row["id"], amount),
+            )
+        if remote["test"] is False and payment["status"] != "succeeded":
             connection.execute(
                 """INSERT INTO account_credits(id,user_id,amount_rub,reason,created_at)
                    SELECT ?,inviter_id,?,'referral',? FROM referrals
@@ -1204,14 +1371,54 @@ class YooKassaNotification(BaseModel):
     object: YooKassaNotificationObject
 
 
+class YooKassaRefundObject(YooKassaNotificationObject):
+    payment_id: str = Field(pattern=r"^[a-zA-Z0-9-]{1,64}$")
+
+
+class YooKassaRefundNotification(BaseModel):
+    event: Literal["refund.succeeded"]
+    object: YooKassaRefundObject
+
+
+def _record_yookassa_refund(connection, payment, refund_id):
+    if connection.execute("SELECT 1 FROM yookassa_refunds WHERE id=?", (refund_id,)).fetchone():
+        return
+    remote = yookassa.request("GET", f"refunds/{refund_id}")
+    if (remote.get("id") != refund_id or remote.get("payment_id") != payment["payment_id"]
+            or remote.get("status") != "succeeded"):
+        return
+    amount = _yookassa_amount_kopecks(remote.get("amount"))
+    order_id = payment["order_id"]
+    if not connection.execute("SELECT 1 FROM yookassa_cash_receipts WHERE order_id=?", (order_id,)).fetchone():
+        row = connection.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        result = _sync_yookassa(connection, row, payment, refresh_succeeded=True)
+        if result["payment_status"] != "succeeded":
+            raise HTTPException(502, "Не удалось подтвердить оплату возвращаемого заказа")
+    receipt = connection.execute(
+        """SELECT c.amount_kopecks - COALESCE(SUM(r.amount_kopecks), 0) AS remaining
+           FROM yookassa_cash_receipts c LEFT JOIN yookassa_refunds r USING (order_id)
+           WHERE c.order_id=? GROUP BY c.order_id""",
+        (order_id,),
+    ).fetchone()
+    if receipt is None:
+        return  # A confirmed test-shop payment has no cash receipt.
+    if amount > receipt["remaining"]:
+        raise HTTPException(502, "Сумма возвратов превышает подтверждённую оплату")
+    connection.execute("INSERT INTO yookassa_refunds VALUES (?,?,?)", (refund_id, order_id, amount))
+
+
 @app.post("/api/payments/yookassa/webhook")
-def yookassa_webhook(body: YooKassaNotification):
+def yookassa_webhook(body: YooKassaNotification | YooKassaRefundNotification):
     # Treat the notification only as a trigger. Fetch authoritative status with
     # this shop's credentials and match the stored amount and order metadata.
     with LOCK, _auth_connection() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        payment = connection.execute("SELECT * FROM yookassa_payments WHERE payment_id=?", (body.object.id,)).fetchone()
-        if payment:
+        is_refund = isinstance(body, YooKassaRefundNotification)
+        payment_id = body.object.payment_id if is_refund else body.object.id
+        payment = connection.execute("SELECT * FROM yookassa_payments WHERE payment_id=?", (payment_id,)).fetchone()
+        if payment and is_refund:
+            _record_yookassa_refund(connection, payment, body.object.id)
+        elif payment:
             row = connection.execute("SELECT * FROM orders WHERE id=?", (payment["order_id"],)).fetchone()
             _sync_yookassa(connection, row, payment)
     return {"ok": True}
@@ -1373,7 +1580,7 @@ def send_message(cid: str, body: PromptRequest, request: Request, user=Depends(c
         try:
             if s.work_type in LONG_WORKS:
                 if chat["lw"].get("final"): raise ValueError("Работа уже написана. Используйте правку раздела или сбросьте план.")
-                plan = make_plan(chat, s, body.prompt)
+                plan = make_plan(chat, s, body.prompt, body.order_id)
                 chat["lw"].setdefault("topic", body.prompt)
                 chat["lw"].update({"plan": plan, "written": {}, "cites": {}, "final": None, "order_id": body.order_id})
                 total = sum(x["words"] for x in plan)
@@ -1381,7 +1588,7 @@ def send_message(cid: str, body: PromptRequest, request: Request, user=Depends(c
             else:
                 chat["lw"] = {}
                 messages = [{"role": m["role"], "content": m["api"]} for m in chat["history"]]
-                answer, cites = run_model(s, build_system(s), messages)
+                answer, cites = run_model(s, build_system(s), messages, order_id=body.order_id)
                 if cites: answer += "\n\n---\n**Ссылки из веб-поиска:**\n" + "\n".join(f"- [{t}]({u})" for u, t in cites.items())
             chat["history"].append({"role": "assistant", "content": answer, "api": answer, "order_id": body.order_id})
             _store_chat(chat)
@@ -1438,7 +1645,7 @@ def write_work(cid: str, body: WriteRequest, request: Request, user=Depends(curr
                     f"ЗАДАЧА: напиши раздел «{section['title']}», объём не менее {section['words']} слов. Что раскрыть: {section['brief']}",
                     RULES_TAIL,
                 ])
-                text, summary, new_cites = gen_section(settings, prompt, section["words"])
+                text, summary, new_cites = gen_section(settings, prompt, section["words"], order_id)
                 written = {**written, str(index): [text, summary]}
                 chat = {**chat, "lw": {**lw, "written": written, "cites": {**lw.get("cites", {}), **new_cites}, "final": None}}
                 _store_chat(chat)
@@ -1499,19 +1706,19 @@ def revise(cid: str, body: ReviseRequest, request: Request, user=Depends(current
                 prompt = "\n\n".join([lw["topic"], outline(lw["plan"]), settings.user_data,
                                       f"Текст раздела «{section['title']}»:\n{lw['written'][key][0]}",
                                       f"Внеси правку и верни полный текст раздела: {body.instruction}", RULES_TAIL])
-                text, summary, cites = gen_section(settings, prompt, section["words"])
+                text, summary, cites = gen_section(settings, prompt, section["words"], order_id)
                 lw["written"][key] = [text, summary]
                 lw["cites"].update(cites)
                 answer = text
                 if lw.get("final"):
                     answer = lw["final"] = assemble(chat)
             elif settings.work_type in LONG_WORKS:
-                lw["plan"] = make_plan(chat, settings, body.instruction)
+                lw["plan"] = make_plan(chat, settings, body.instruction, order_id)
                 answer = "**План работы**\n\n" + plan_markdown(lw["plan"])
             else:
                 messages = [{"role": m["role"], "content": m["api"]} for m in chat["history"]]
                 messages.append({"role": "user", "content": f"Внеси правку и верни полный обновлённый текст работы: {body.instruction}"})
-                answer, _ = run_model(settings, build_system(settings), messages)
+                answer, _ = run_model(settings, build_system(settings), messages, order_id=order_id)
             chat["history"].extend([{"role": "user", "content": body.instruction, "api": body.instruction},
                                     {"role": "assistant", "content": answer, "api": answer}])
             chat["free_edits_remaining"] -= 1
